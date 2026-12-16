@@ -1,4 +1,4 @@
-# Swiper 1.0.0 for Chrome
+# Swiper 1.0.1 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 

@@ -1,8 +1,11 @@
 // Stay in the current Direct conversation. Instagram handles both the viewer
 // and pagination. All references are local to this tab and discarded on exit.
 (() => {
-  const thread = () => location.pathname.match(/^\/direct\/t\/[^/]+/)?.[0];
-  const permalink = /^\/(?:reels?|p|tv)\/[\w-]+\/?$/;
+  const thread = (path = location.pathname) => path.match(/^\/direct\/t\/[^/]+/)?.[0];
+  // The card, the overlay and the link on its timestamp can use different
+  // routes for a single post. Compare the shortcode, preserving its case.
+  const permalink = /^\/(?:[\w.]+\/)?(?:reels?|p|tv)\/([\w-]+)\/?$/;
+  const code = path => path.match(permalink)?.[1];
   const dialog = '[role="dialog"],[aria-modal="true"],dialog[open]';
   const region = '[role="log"],[role="grid"],[role="feed"],[role="list"]';
   const exclude = 'nav,header,aside,[role="navigation"],[role="banner"],[contenteditable="true"]';
@@ -43,7 +46,7 @@
     const row = element.closest("[data-message-id],[data-item-id]");
     const id = row?.dataset.messageId || row?.dataset.itemId || "";
     const src = element.currentSrc || element.src || element.poster;
-    const key = link?.pathname || (src && new URL(src, location.href).pathname) || id || element.style.backgroundImage;
+    const key = (link && code(link.pathname)) || (src && new URL(src, location.href).pathname) || id || element.style.backgroundImage;
     return { element, action, key: key && id + "|" + key, top:box.top, left:box.left };
   }
 
@@ -58,12 +61,12 @@
     return [...seen.values()].sort((a,b) => a.top - b.top || a.left - b.left);
   }
 
-  function closer(root) {
+  function closer(root, ignore) {
     for (const el of root.querySelectorAll('[aria-label],[title]')) {
       const name = el.getAttribute("aria-label") || el.getAttribute("title");
       if (!/^(close|chiudi|dismiss|cerrar|fermer|schließen|fechar|chiudi finestra)$/i.test(name.trim())) continue;
       const btn = el.closest('button,[role="button"]');
-      if (btn && visible(btn)) return btn;
+      if (btn && !ignore?.has(btn) && visible(btn)) return btn;
     }
   }
 
@@ -74,7 +77,7 @@
       if (s.existing.has(panel) || !visible(panel) || panel.contains(s.list)) continue;
       if (panel.querySelector("img,video,article")) return panel;
     }
-    const close = closer(document);
+    const close = closer(document, s.existing);
     if (close && !s.existing.has(close)) {
       for (let p = close.parentElement; p && p !== document.body && !p.contains(s.list); p = p.parentElement) {
         if (p.querySelector("img,video") && visible(p)) return p;
@@ -191,7 +194,7 @@
   }
 
   async function dismiss(s) {
-    const btn = closer(s.panel) || closer(document);
+    const btn = closer(s.panel, s.existing) || closer(document, s.existing);
     if (btn && !s.existing.has(btn)) btn.click();
     else if (permalink.test(location.pathname) && navigation.currentEntry?.index === s.historyIndex + 1 &&
         navigation.entries().some(e => e.index === s.historyIndex && e.url === s.url)) {
@@ -347,14 +350,24 @@
     },250);
   }
 
-  window.addEventListener("click", async event => {
+  async function begin(context) {
+    closeSession(session);
+    const s = session = { ...context, events:new AbortController() };
+    s.panel = await waitFor(s, () => viewer(s), 6500);
+    if (!s.panel || !valid(s)) return closeSession(s);
+    attach(s);
+  }
+
+  window.addEventListener("click", event => {
     const id = thread();
     if (!id || !event.isTrusted || event.button || event.ctrlKey || event.shiftKey ||
         event.metaKey || event.altKey || document.fullscreenElement || session?.busy) return;
     const node = event.target;
     if (!node.closest || node.closest(exclude) || node.closest("[data-swiper]")) return;
     if (session?.panel && visible(session.panel)) return;
-    if (!node.closest("img,video,"+button) && !node.closest('[role="row"],[role="listitem"],[role="img"]')) return;
+    // Clicks on a plain overlay DIV can land next to the underlying image.
+    // Restrict the hit test to the same conversation, outside the composer.
+    if (node.closest('input,textarea,[role="textbox"],[contenteditable="true"]')) return;
     const {list,scroll} = scopeFor(node);
     const items = collect(list);
     const current = items.find(v => v.element.contains(node)) ||
@@ -365,16 +378,32 @@
           event.clientY >= rect.top && event.clientY <= rect.bottom;
       });
     if (!current) return;
-    closeSession(session);
     const existing = new Set([...document.querySelectorAll(dialog)].filter(visible));
     const close = closer(document);
     if (close) existing.add(close);
-    const s = session = {
+    begin({
       thread:id, list, scroll, items, current, existing, url:location.href,
-      historyIndex:navigation.currentEntry?.index, events:new AbortController()
-    };
-    s.panel = await waitFor(s, () => viewer(s));
-    if (!s.panel || !valid(s)) return closeSession(s);
-    attach(s);
+      historyIndex:navigation.currentEntry?.index
+    });
   },true);
+
+  // Some cards navigate on pointerdown, before a click reaches the page.
+  // Only resume a same-document transition from Direct with one matching card.
+  navigation.addEventListener("currententrychange", event => {
+    if (session?.busy || session?.host || !event.from?.url) return;
+    const from = new URL(event.from.url);
+    const id = thread(from.pathname);
+    const post = code(location.pathname);
+    if (!id || !post || from.origin !== location.origin) return;
+    const matches = [...document.querySelectorAll('a[href]')].filter(a =>
+      a.origin === location.origin && code(a.pathname) === post && visible(a) &&
+      !a.closest(dialog + "," + exclude));
+    if (matches.length !== 1) return;
+    const {list,scroll} = scopeFor(matches[0]);
+    const items = collect(list);
+    const current = items.find(v => v.action === matches[0]);
+    if (!current || (session?.current.action === current.action)) return;
+    begin({thread:id,list,scroll,items,current,existing:session?.existing || new Set(),
+      url:from.href,historyIndex:event.from.index});
+  });
 })();

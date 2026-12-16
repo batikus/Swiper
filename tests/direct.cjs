@@ -144,6 +144,46 @@ const ext = path.resolve("extension");
     await page.waitForTimeout(300);
     await page.keyboard.press("Escape");
     await page.waitForSelector('[data-swiper="direct"]',{state:"detached"});
+
+    // A Direct card links to /author/reel/ID, but opens a /p/ID modal on
+    // pointerdown. The real close control is a sibling of the dialog.
+    await page.goto("https://www.instagram.com/direct/t/222/");
+    await page.evaluate(()=>{
+      chat.onscroll=null;
+      function card(id) {
+        const el = document.createElement("a");
+        el.href="/creator.name/reel/"+id+"/";
+        el.style="display:block;width:200px;height:150px";
+        el.innerHTML='<img width="200" height="150" src="/'+id+'.svg">';
+        el.onclick=e=>{
+          e.preventDefault();
+          history.pushState({},"","/p/"+id+"/");
+          const modal = document.createElement("div");
+          modal.innerHTML='<button aria-label="Chiudi">X</button><div role="dialog" data-current="'+id+'"><article><video muted autoplay src="/demo.webm"></video></article></div>';
+          modal.querySelector("button").style.zIndex="99";
+          modal.querySelector("button").onclick=()=>{
+            modal.remove();
+            history.replaceState({},"","/direct/t/222/");
+          };
+          document.body.append(modal);
+        };
+        return el;
+      }
+      const front=card("Latest_2");
+      chat.replaceChildren(card("First-1"),front);
+      const overlay=document.createElement("div");
+      overlay.id="transparent";
+      overlay.style="position:absolute;inset:0";
+      overlay.onpointerdown=()=>front.click();
+      front.style.position="relative";
+      front.append(overlay);
+    });
+    await page.click("#transparent");
+    await check("Latest_2");
+    await page.keyboard.press("ArrowUp");
+    await check("First-1");
+    await page.keyboard.press("ArrowDown");
+    await check("Latest_2");
     assert.deepEqual(errors,[]);
     console.log("OK");
   } catch(e) { console.log(errors); throw e; }
