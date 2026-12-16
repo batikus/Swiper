@@ -1,0 +1,108 @@
+# Swiper 1.2.6 · Architecture and debugging
+
+## Where the code runs
+
+The [Manifest V3 configuration](extension/manifest.json) registers two content scripts at `document_start`. Instagram Direct runs independently. The service worker handles video discovery across tabs.
+
+| Component | Responsibility |
+|---|---|
+| [instagram.js](extension/instagram.js) | Manages Direct sessions, DOM discovery, pagination, input, transitions, and recovery |
+| [instagram.css](extension/instagram.css) | Hides the conversation behind the popover while preserving its layout |
+| [fullscreen.js](extension/fullscreen.js) and [popup.js](extension/popup.js) | Start cross-tab playback from the player or popup |
+| [worker.js](extension/worker.js) | Scans tabs, queues videos, activates windows, and restores window state |
+| [player.js](extension/player.js) | Finds players and expands videos and their parent frames |
+
+## From opening Direct to the first swipe
+
+The content script runs in the extension’s isolated world and shares the DOM with Instagram. The tab keeps all Direct state in the `session` variable in memory. Swiper uses the site’s regular controls without calling private Instagram APIs.
+
+1. A capture-phase `click` listener detects a trusted gesture inside `/direct/t/…`. It records the selected element, conversation, history position, and any open dialogs. A `navigation.currententrychange` listener also detects some viewers opened on `pointerdown`.
+2. `scopeFor` walks up the card’s ancestors. It prefers a container with `overflow-y: auto` or `scroll`, a usable scroll range, and several message rows. Otherwise it falls back to the detected group and the document scroller.
+3. `collect` and `identify` classify post links, videos, images, and buttons that look like cards. They filter out avatars and reaction controls, among other elements. A link inside a clickable wrapper takes priority. Swiper sorts `getBoundingClientRect()` values from top to bottom, then left to right. This also handles `column-reverse` lists.
+4. `begin` waits up to 6.5 seconds for `viewer` to find the new dialog. `attach` mounts the controls in a closed shadow root, with separate manual popovers for the controls and spinner. `maskChat` marks the subtree behind the viewer. CSS changes its opacity and disables pointer events while keeping the list measurable.
+5. The wheel listener tracks vertical motion. It accumulates 36 units and groups events until a 180 ms pause. Comments and text fields retain native scrolling. Arrow keys and vertical swipes call the same `step` function.
+
+## Data model and virtualized lists
+
+| Session field | Purpose |
+|---|---|
+| `items` | Recognized media from oldest to newest, including rows Instagram has removed from the DOM |
+| `origin`, `current` | References to the first opened card and the current card. Inserting older messages preserves both references |
+| `list`, `scroll`, `range` | Subtree to scan, scroll container, and first and last items identified in the latest DOM window |
+| `goal`, `assets` | Cumulative target for videos older than the starting point and resources requested for preloading |
+| `busy`, `generation` | Prevent overlapping swipes and let background scans detect when they should stop |
+| `search`, `reverse` | Cancellable search and any opposite movement queued for after cleanup |
+| `edge` | Card where the upward search stopped and the earliest time to retry |
+
+Swiper selects `items[items.indexOf(current) + direction]`, using −1 for ↑ and +1 for ↓. Instagram can reuse an HTML element for a different message. `merge` checks the clickable element and its key first, then looks for that key among rows whose DOM nodes have changed. It uses message IDs when available, shortcodes to distinguish posts, and resource paths or other card metadata as fallbacks. Existing objects keep their identity while their DOM references change.
+
+When two groups overlap, shared cards determine where new ones belong. Otherwise Swiper infers order from the scroll direction and the previous window’s boundaries. Before clicking, `usable` checks that the element is connected, belongs to the list, and still represents the same item. `verifyNeighbour` checks the order again after returning to the chat and waits up to 1.8 seconds for intermediate previews to load.
+
+These checks are heuristic. A row missing entirely from the DOM has no verifiable ID or position. Two shares of the same post can be ambiguous without message IDs. The queue retains card references throughout the session. The initial preload target of 20 does not cap the length of `items`.
+
+## Preloading and pagination
+
+`scheduleFill` runs 180 ms after opening and usually 500 ms after a switch. Background scans have a 45-second budget, stop when the generation changes, and try to return the list near the current card. A foreground search invalidates previous work. Requests Instagram has already started may still complete later.
+
+`fillReady` counts videos older than `origin`. The initial `goal` is 20. After 10 videos it rises to 30, then to 40 after 20. Photos stay in sequence. The resource window also retains up to ten previously visited videos. Moving back through the queue does not reduce the cumulative goal.
+
+`warm` creates an `Image` for the thumbnail and, when possible, a `link rel="prefetch"` for the video URL or Instagram permalink. If the chat exposes only a permalink, the request fetches the post page. Instagram and Chrome determine video availability, downloads, and cache reuse. The preload target counts discovered cards.
+
+`scanHistory` scrolls by about 85% of the viewport, with a minimum of 160 px. At the boundary, it moves away and back to trigger loading. It checks rows again even if the height stays the same. Two consecutive resets of `scrollTop` within a scan suggest the chat may be locked. If the target is newer than the mounted rows, even an upward swipe can require scrolling the chat down.
+
+## Why navigation could stall after the fourth Reel
+
+In 1.2.5, recovery with the viewer closed depended on `!s.hasSwitched`. The first successful switch disabled that path for the rest of the session. Also, `loadedBehindViewer` could remain true after a successful load even if Instagram later paused pagination. An upward search could then take 25 seconds and the next gesture would repeat the same attempt.
+
+Version 1.2.6 tracks attempts per card. After one or more successful switches, the following rules apply.
+
+| Event | Behavior |
+|---|---|
+| ↑ with a card available | Verify its identity and switch to the adjacent card |
+| ↑ with no card available | Search with the player active. On failure, save `edge.item = current`, keep the player open, and display a notice |
+| Second ↑ on the same card | Recheck the DOM. If necessary, run a final brief check, then search the covered chat for up to three seconds if the original card can be recovered |
+| No result in the chat either | Try to reopen the Reel at its previous position. Wait eight seconds before repeating the same unsuccessful recovery. Newly available cards can open immediately |
+| ↓ during an upward search | Cancel the search and reverse direction after cleanup |
+| Esc during a search | Cancel without queuing a movement |
+
+If the session starts at the oldest card, Swiper can try recovery on the first swipe. When it cannot identify the current node, it avoids closing a viewer it might be unable to restore.
+
+## Transitions and time limits
+
+`step` sets `busy` and invalidates prefetch work. `holdView` attempts a View Transition and prepares a canvas with the outgoing frame. `dismiss` uses Instagram’s close control. It falls back to browser history only when the previous entry belongs to the same conversation and document. `prepareOlder` requests another page during the switch to the last available preview. After a final check, `openItem` clicks the native control and waits for the new viewer and media. The previous frame covers the interval while Instagram rebuilds the player.
+
+The vertical transition lasts 280 ms with 16 ms of overlap. Reduced motion skips the animation. If switching fails, `restoreViewer` finds the previous card and tries to restore `currentTime` and the pause state when supported. The `finally` block releases temporary elements, removes the spinner, clears `busy`, and handles any queued reverse movement.
+
+| Operation | Time limit |
+|---|---|
+| Normal foreground search | Up to 5.5 s |
+| Brief check when pagination appears suspended | 1.2 s |
+| Check on a second swipe from the same card | 300 ms |
+| Search in the covered chat | Up to 3 s |
+| Shared swipe budget | 8.5 s |
+| Separate recovery window once the player has closed | Up to 2.5 s |
+
+Deadlines use `performance.now()`. The shared budget caps nested waits, so the times in the table are not additive. These timeouts are cooperative. A busy main thread, suspended tab timers, rendering, and cleanup can add latency.
+
+## Local diagnostics
+
+Open **DevTools → Console**, enable **Verbose**, and filter for `[Swiper:Direct]`. Open a Reel from a conversation and reproduce the issue. `trace` logs numbers, booleans, and fixed event names locally. It excludes URLs, message IDs, accounts, text, and DOM nodes. Swiper does not send logs to a server.
+
+| Field or event | Meaning |
+|---|---|
+| `known`, `mounted`, `index` | Known cards, cards found in the last scan, and current index. Loading older rows can increase the index |
+| `pinned`, `viewer` | Whether Swiper detected repeated scroll resets and whether it has a viewer reference |
+| `found`, `stalled`, `deadline`, `cancelled` | Search outcome. `ms` gives the elapsed time |
+| `edge-miss`, `edge-retry` | First unsuccessful attempt or a retry in the covered chat |
+| `cooldown` | Recovery already attempted. `ms` gives the remaining wait |
+| `restore`, `changed`, `unchanged` | Recovery start and gesture outcome. For the last two events, `ms` gives the total elapsed time |
+
+A typical trace shows `swipe → stalled → edge-miss → unchanged`, followed by `swipe → deadline → edge-retry → found → changed`. If `known` grows and `index` changes without a `changed` event, older rows may have been prepended. A `deadline` alone does not establish that the chat history has ended.
+
+## Video playback across tabs
+
+`worker.js` serializes commands through a Promise chain. It queries tabs in regular windows and injects `player.js` into accessible frames on demand. The script finds videos even in open shadow roots, reports dimensions and playback state, and reconstructs the frame path. The worker stores the queue in `chrome.storage.session`, enters full screen, activates the tab, and sends commands along the frame chain. `expand` enlarges existing elements using popovers and temporary CSS rules. On exit, the worker restores window states and clears the session.
+
+## Reproducing the tests
+
+Install the dependencies in the [README](README.md) and run `node tests/retry.cjs` from the repository root. The test intercepts requests in a temporary Chromium profile. The first page loads with the dialog open, while subsequent pages require it to stay closed for at least 900 ms. The test checks Reel order, two recoveries, a persistent loading indicator, the cooldown, and the absence of fixture data in logs. The live DOM may differ from the simulation.

@@ -12,6 +12,9 @@
   const button = 'button,[role="button"],[role="link"],a[href]';
   const messageRow = '[aria-roledescription="message" i],[aria-roledescription="messaggio" i],[data-message-id],[data-item-id]';
   const INITIAL = 20, REFILL = 10;
+  const SEARCH_MS = 5500, EDGE_RETRY_MS = 3000, COOLDOWN_MS = 8000;
+  const SWITCH_MS = 8500, RESTORE_MS = 2500;
+  const until = (s, ms) => Math.min(performance.now()+ms, s.stepUntil ?? Infinity);
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => el?.isConnected && el.getClientRects().length &&
     el.checkVisibility({checkVisibilityCSS:true});
@@ -147,7 +150,7 @@
   }
 
   async function waitFor(s, test, timeout = 3500) {
-    const end = performance.now() + timeout;
+    const end = until(s,timeout);
     while (valid(s)) {
       const result = test();
       if (result) return result;
@@ -254,6 +257,16 @@
     return s.items[s.items.indexOf(s.current) + direction];
   }
 
+  // Only numeric state and fixed event names. No content, element handles,
+  // message keys, URLs, thread IDs or error objects in the DevTools log.
+  function trace(s, event, direction = 0, ms = 0) {
+    console.debug("[Swiper:Direct]", JSON.stringify({
+      event, direction, ms:Math.round(ms), known:s.items.length,
+      index:s.items.indexOf(s.current), mounted:s.mountedCount,
+      pinned:Boolean(s.scrollPinned), viewer:Boolean(s.panel)
+    }));
+  }
+
   function atLatest(scroll) {
     const reverse = getComputedStyle(scroll).flexDirection === "column-reverse";
     return reverse ? scroll.scrollTop >= -2 : scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 2;
@@ -341,25 +354,32 @@
     const batch = collect(s.list).filter(v => !s.panel?.contains(v.element));
     const oldest = s.items[0];
     const mounted = new Set(merge(s,batch,direction || s.lastTravel || 0));
+    s.mountedCount = batch.length;
     if (s.panel && oldest !== s.items[0]) s.loadedBehindViewer = true;
     const first = s.items.findIndex(item=>mounted.has(item));
     const last = s.items.findLastIndex(item=>mounted.has(item));
     if (first >= 0) s.range = {first:s.items[first],last:s.items[last]};
   }
 
-  async function seek(s, direction, timeout = direction < 0 ? 25000 : 5000) {
+  async function seek(s, direction, timeout = SEARCH_MS) {
     const scroll = s.scroll;
     const start = scroll.scrollTop;
     const anchor = s.current.element;
     const top = anchor.getBoundingClientRect().top;
-    const deadline = performance.now() + timeout;
+    const began = performance.now();
+    const deadline = until(s,timeout);
     const search = s.search = { direction, cancelled:false };
     const running = () => valid(s) && !search.cancelled && performance.now() < deadline &&
       (s.panel ? visible(s.panel) : thread() === s.thread);
     try {
       s.host.setAttribute("data-searching", "");
       const target = await scanHistory(s,direction,running,false);
-      if (running() && target) return target;
+      if (running() && target) {
+        trace(s,"found",direction,performance.now()-began);
+        return target;
+      }
+      trace(s,search.cancelled ? "cancelled" : performance.now()>=deadline ? "deadline" : "stalled",
+        direction,performance.now()-began);
       if (valid(s) && scroll.isConnected) {
         const offset = anchor.isConnected ? anchor.getBoundingClientRect().top - top : start - scroll.scrollTop;
         if (Math.abs(offset)>1) scroll.scrollBy({top:offset, behavior:"instant"});
@@ -396,6 +416,7 @@
         if (scope.scroll !== scroller && scope.scroll !== document.scrollingElement) {
           Object.assign(s,scope);
           if (s.panel) maskChat(s,s.panel);
+          await delay(65);
           continue;
         }
       }
@@ -458,10 +479,10 @@
         return s.items.length !== prior || (mounted && !usable(s,frontier)) ||
           (!filling && usable(s,adjacent(s,direction)));
       };
-      const wait = travel > 0 ? 520 : retries ? 3200 : 650;
+      const wait = travel > 0 ? 520 : retries ? (filling ? 3200 : 800) : 650;
       let progress = await waitFor(s,changed,wait);
       if (!progress && travel < 0 && running() && [...scroller.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible)) {
-        progress = await waitFor(s,changed,7000);
+        progress = await waitFor(s,changed,filling ? 7000 : 4500);
       }
       if (!running()) return;
       if (progress) retries = 0;
@@ -521,7 +542,7 @@
   // The dialog can close before all Direct previews remount. A previously
   // cached permalink can still be clickable while closer rows are loading.
   async function verifyNeighbour(s,direction) {
-    const deadline = performance.now()+1800;
+    const deadline = until(s,1800);
     let checkedGap = false;
     while (valid(s) && thread() === s.thread && reconnect(s)) {
       refreshHistory(s,0);
@@ -585,6 +606,9 @@
     if (!valid(s)) return;
     if (!visible(s.panel)) s.panel = viewer(s) || null;
     if (s.panel || thread() !== s.thread) return;
+    // Reserve a single recovery window even if the switch used its budget.
+    s.stepUntil = s.restoreUntil ??= performance.now()+RESTORE_MS;
+    trace(s,"restore");
     // The failed card may have replaced all rows including the original.
     // Find the old message by identity instead of clicking a recycled node.
     const mounted = await waitFor(s,()=>{
@@ -683,8 +707,9 @@
       `);
       document.adoptedStyleSheets = [...document.adoptedStyleSheets,sheet];
       transition = document.startViewTransition(() => {});
-      await transition.ready;
-      fade = document.getAnimations().find(a => a.animationName === "swiperCrossfade");
+      const ready = await Promise.race([transition.ready.then(()=>true),delay(450)]);
+      if (!ready) transition.skipTransition();
+      else fade = document.getAnimations().find(a => a.animationName === "swiperCrossfade");
     } catch { /* The canvas also works when a site interrupts the transition. */ }
     return async direction => {
       if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -741,6 +766,9 @@
     s.host.setAttribute("aria-busy","true");
     s.host.removeAttribute("aria-label");
     s.status.textContent = "";
+    const began = performance.now();
+    s.stepUntil = began+SWITCH_MS;
+    s.restoreUntil = null;
     let reveal, playback, changed = false;
     try {
       document.documentElement.append(s.loader);
@@ -749,28 +777,41 @@
       if (liveChat) refreshHistory(s,0);
       let target = adjacent(s,direction);
       const older = direction < 0;
-      const canProbe = older && (!s.loadedBehindViewer || s.scrollPinned);
+      const edge = older && s.edge?.item === s.current ? s.edge : null;
+      trace(s,"swipe",direction);
+      // Re-read mounted rows first: newly arrived content always wins, even
+      // during cooldown. Otherwise don't run the same history scan twice.
+      if (edge && performance.now() < edge.retryAt && !target) {
+        trace(s,"cooldown",direction,edge.retryAt-performance.now());
+        return reportProblem(s,"No new items. Try again shortly");
+      }
       if (liveChat && !usable(s,target)) {
-        // First try without interrupting playback. If this viewer has never
-        // allowed pagination, don't spend the whole search budget here.
-        const probeTime = s.loadedInChat ? 300 : 1050;
-        target = await seek(s,direction,canProbe ? probeTime : undefined);
+        const probe = older && !target && (!s.loadedBehindViewer || s.scrollPinned);
+        const timeout = edge ? 300 : probe ? 1200 : SEARCH_MS;
+        target = await seek(s,direction,timeout);
       }
       if (s.cancelled || !valid(s) || !visible(s.panel)) return;
-      // Some Direct routes suspend or unmount the conversation until the
-      // modal is dismissed. Retry only at the older edge, under the same
-      // visual cover used for a normal switch, with a way back to this card.
-      const recentlyTried = s.retryEdge === s.current && performance.now() < s.retryEdgeAfter;
-      const unlock = !target && older && !s.hasSwitched && (!liveChat || !s.loadedBehindViewer || s.scrollPinned) &&
-        (!liveChat || usable(s,s.current)) && !recentlyTried;
+      // A successful page earlier in the session says nothing about whether
+      // Instagram still paginates behind this particular viewer. A second
+      // explicit swipe at the same boundary permits one covered retry.
+      const initial = !s.hasSwitched && (!liveChat || !s.loadedBehindViewer || s.scrollPinned);
+      const unlock = !target && older && (initial || edge) &&
+        (!edge || performance.now() >= edge.retryAt) && (!liveChat || usable(s,s.current));
       if (!target && !unlock) {
-        if (older) reportProblem(s,adjacent(s,direction) ? "Preview unavailable" : "No more items loaded");
+        if (older) {
+          s.edge = edge || {item:s.current,retryAt:0};
+          trace(s,"edge-miss",direction);
+          reportProblem(s,liveChat && !usable(s,s.current) ?
+            "Current preview unavailable" : "Scroll up again to search the chat");
+        }
         return;
       }
+      if (unlock) trace(s,"edge-retry",direction);
       const outgoing = mainMedia(s.panel);
       if (outgoing?.matches("video")) playback = {time:outgoing.currentTime,paused:outgoing.paused};
       reveal = await holdView(s);
       if (!valid(s)) return closeSession(s);
+      if (performance.now() >= s.stepUntil) return;
       // Instagram can recycle the row while Chrome takes the snapshot.
       if (target && liveChat) {
         if (!reconnect(s)) return;
@@ -791,13 +832,12 @@
         // thread. It may now be a different ancestor of the same card.
         refreshHistory(s,0);
         if (usable(s,s.current)) Object.assign(s,scopeFor(s.current.element));
-        target = await seek(s,direction,4000);
+        target = await seek(s,direction,EDGE_RETRY_MS);
         if (target) {
-          s.loadedInChat = true;
-          s.retryEdge = null;
+          s.scrollPinned = false;
+          s.retryAfter = 0;
         } else if (!s.cancelled) {
-          s.retryEdge = s.current;
-          s.retryEdgeAfter = performance.now()+8000;
+          s.edge = {item:s.current,retryAt:performance.now()+COOLDOWN_MS};
         }
       } else {
         if (older) await prepareOlder(s,target);
@@ -805,13 +845,14 @@
       }
       if (!valid(s)) return closeSession(s);
       if (target) target = await verifyNeighbour(s,direction);
-      if (target && await openItem(s,target)) {
+      if (target && performance.now()<s.stepUntil && await openItem(s,target)) {
         s.hasSwitched = true;
+        s.edge = null;
         changed = true;
         s.cover.hidden = true;
       } else {
         await restoreViewer(s,playback);
-        if ((s.cancelled || (unlock && !target)) && s.panel) s.cover.hidden = true;
+        if (s.cancelled && s.panel) s.cover.hidden = true;
         else reportProblem(s, target ? "Could not open this item" : "No more items loaded");
       }
     } catch {
@@ -824,15 +865,17 @@
       }
       catch { /* A replaced player can cancel its animation mid-slide. */ }
       finally {
-        s.releaseView?.();
+        try { s.releaseView?.(); } catch { /* The host page can remove the overlay. */ }
         s.loader.remove();
         s.host.removeAttribute("aria-busy");
         s.busy = false;
+        s.stepUntil = null;
+        trace(s,changed ? "changed" : "unchanged",direction,performance.now()-began);
         const reverse = s.reverse;
         s.reverse = null;
         if (reverse && valid(s) && visible(s.panel)) {
           queueMicrotask(()=>step(s,reverse));
-        } else if (valid(s) && !s.cancelled) {
+        } else if (valid(s) && !s.cancelled && !s.edge) {
           fillReady(s);
           scheduleFill(s,500);
         }
