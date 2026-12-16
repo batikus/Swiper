@@ -1,0 +1,12 @@
+/* Keep Direct laid out for pagination, but hide its scrolling and resizing.
+   The popover condition also releases the mask if the extension is unloaded. */
+html:has(> [data-swiper="direct"]:popover-open) [data-swiper-chat] {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: none !important;
+}
+
+html:has(> [data-swiper="direct"]:popover-open),
+html:has(> [data-swiper="direct"]:popover-open) body {
+  background-color: #101014 !important;
+}

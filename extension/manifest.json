@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Swiper",
   "description": "Switch between full-screen videos across open tabs or browse photos and Reels in order in Instagram chats.",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "storage"],
   "host_permissions": ["http://*/*", "https://*/*", "file:///*"],
@@ -17,6 +17,7 @@
     {
       "matches": ["https://www.instagram.com/*", "https://instagram.com/*", "https://m.instagram.com/*"],
       "js": ["instagram.js"],
+      "css": ["instagram.css"],
       "run_at": "document_start"
     }
   ],

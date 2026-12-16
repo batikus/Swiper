@@ -19,6 +19,9 @@
   // Capture before the site's own shortcuts, but only handle keys when a
   // Direct media viewer has actually been recognized.
   window.addEventListener("keydown", event => session?.onKey?.(event), true);
+  // Register before the site's own capture listeners, including those that
+  // dismiss a post on wheel. Outside the viewer this handler is inert.
+  window.addEventListener("wheel", event => session?.onWheel?.(event), {capture:true, passive:false});
 
   function scopeFor(node) {
     const main = node.closest('main,[role="main"]') || document.body;
@@ -144,11 +147,30 @@
     }
   }
 
+  // Mask just the branch behind the viewer. Keep the dialog, any external
+  // close control and all layout metrics available to the native page.
+  function maskChat(s, panel) {
+    let branch = null;
+    if (panel && s.list.isConnected) {
+      const close = closer(panel,s.existing) || closer(document,s.existing);
+      const start = s.list.contains(panel) ? s.current.element : s.list;
+      for (let el=start; el && el!==document.body && el!==document.documentElement; el=el.parentElement) {
+        if (el.contains(panel) || panel.contains(el) || (close && el.contains(close))) break;
+        branch = el;
+      }
+    }
+    if (branch === s.mask) return;
+    s.mask?.removeAttribute("data-swiper-chat");
+    s.mask = branch;
+    branch?.setAttribute("data-swiper-chat","");
+  }
+
   function closeSession(s) {
     if (!s || session !== s) return;
     session = null;
     clearInterval(s.monitor);
     clearTimeout(s.fillTimer);
+    maskChat(s,null);
     s.loader?.remove();
     for (const asset of s.assets?.values() || []) asset.release();
     s.releaseView?.();
@@ -315,7 +337,7 @@
     const start = scroll.scrollTop;
     const anchor = s.current.element;
     const top = anchor.getBoundingClientRect().top;
-    const deadline = performance.now() + (direction > 0 ? 5000 : 25000);
+    const deadline = performance.now() + (direction < 0 ? 25000 : 5000);
     const search = s.search = { cancelled:false };
     const running = () => valid(s) && !search.cancelled && performance.now() < deadline &&
       (s.panel ? visible(s.panel) : thread() === s.thread);
@@ -443,11 +465,28 @@
     try { trigger.click(); } finally { window.removeEventListener("click",prevent); }
     const panel = await waitFor(s, () => viewer(s), 5500);
     if (panel) {
-      s.current = item;
       s.panel = panel;
       await waitForMedia(s);
+      if (!valid(s) || !visible(s.panel)) return false;
+      s.current = item;
       return true;
     }
+  }
+
+  async function restoreViewer(s) {
+    if (!valid(s)) return;
+    if (!visible(s.panel)) s.panel = viewer(s) || null;
+    if (s.panel || thread() !== s.thread) return;
+    // The failed card may have replaced all rows including the original.
+    // Find the old message by identity instead of clicking a recycled node.
+    const mounted = await waitFor(s,()=>{
+      if (!reconnect(s) || !visible(s.scroll)) return false;
+      refreshHistory(s,0);
+      return usable(s,s.current) || usable(s,s.range?.first);
+    },1800);
+    if (!mounted) return;
+    const original = usable(s,s.current) ? s.current : await seek(s,0);
+    if (original) await openItem(s,original);
   }
 
   function mainMedia(panel) {
@@ -583,22 +622,25 @@
     try {
       document.documentElement.append(s.loader);
       s.loader.showPopover();
-      if (s.list.isConnected && visible(s.scroll)) refreshHistory(s,0);
+      const liveChat = reconnect(s) && visible(s.scroll);
+      if (liveChat) refreshHistory(s,0);
       let target = adjacent(s,direction);
-      if (s.panel && s.list.isConnected && visible(s.scroll)) {
-        if (!usable(s,target)) target = await seek(s,direction);
-        if (s.cancelled || !valid(s) || !visible(s.panel)) return;
-        // Instagram sometimes suspends pagination while a modal is open.
-        // Retry older history with the chat unlocked behind the transition.
-        if (!target && (direction > 0 || !usable(s,s.current))) return;
-      } else if (s.panel && !target && direction > 0) {
-        return;
-      }
+      if (liveChat && !usable(s,target)) target = await seek(s,direction);
+      // Never dismiss the viewer to look for a possible next message.
+      if (!target || s.cancelled || !valid(s) || !visible(s.panel)) return;
       reveal = await holdView(s);
       if (!valid(s)) return closeSession(s);
+      // Instagram can recycle the row while Chrome takes the snapshot.
+      if (liveChat && !usable(s,target)) {
+        if (!reconnect(s)) return;
+        refreshHistory(s,0);
+        if (!usable(s,target)) return;
+      }
       s.cover.hidden = false;
+      maskChat(s,null);
       s.status.textContent = "";
       if (s.panel && !await dismiss(s)) {
+        await restoreViewer(s);
         return reportProblem(s, "Could not return to the chat");
       }
       s.panel = null;
@@ -608,14 +650,18 @@
         changed = true;
         s.cover.hidden = true;
       } else {
-        await openItem(s,s.current);
+        await restoreViewer(s);
         if (s.cancelled && s.panel) s.cover.hidden = true;
         else reportProblem(s, target ? "Could not open this item" : "No more items loaded");
       }
     } catch {
+      if (!s.cover.hidden) await restoreViewer(s).catch(()=>{});
       reportProblem(s, "Could not switch items");
     } finally {
-      try { if (valid(s) && reveal && changed) await reveal(direction); }
+      try {
+        if (valid(s) && visible(s.panel)) maskChat(s,s.panel);
+        if (valid(s) && reveal && changed) await reveal(direction);
+      }
       catch { /* A replaced player can cancel its animation mid-slide. */ }
       finally {
         s.releaseView?.();
@@ -704,6 +750,7 @@
       btn.onclick = e => { e.stopPropagation(); if (e.isTrusted) step(s,i ? 1 : -1); };
     });
     document.documentElement.append(host);
+    maskChat(s,s.panel);
     host.showPopover();
     const listen = (type,fn) => window.addEventListener(type,fn,{capture:true, passive:false, signal:s.events.signal});
     const editable = e => e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]');
@@ -727,10 +774,11 @@
       if (!e.repeat) step(s,dir);
     };
     let last = 0, distance = 0, swiped = false;
-    listen("wheel", e => {
-      if (!active() || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || !e.deltaY ||
+    s.onWheel = e => {
+      if (!valid(s) || document.fullscreenElement || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || !e.deltaY ||
           Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
-      if (editable(e) || inComments(s.panel, e.target)) {
+      if (!s.busy && !active()) return;
+      if (s.cover.hidden && (inComments(s.panel,e.target) || (s.panel?.contains(e.target) && editable(e)))) {
         distance = 0;
         swiped = false;
         return;
@@ -739,6 +787,12 @@
       e.preventDefault();
       e.stopImmediatePropagation();
       const now = performance.now();
+      if (s.busy) {
+        last = now;
+        swiped = true;
+        distance = e.deltaY;
+        return;
+      }
       if (now-last > 180 || Math.sign(distance) !== Math.sign(e.deltaY)) {
         distance = 0;
         swiped = false;
@@ -749,7 +803,7 @@
         swiped = true;
         step(s,distance > 0 ? 1 : -1);
       }
-    });
+    };
     let touch;
     listen("touchstart", e => {
       touch = e.isTrusted && !editable(e) && !inComments(s.panel, e.target) &&
@@ -770,9 +824,13 @@
       if (!valid(s)) return stop();
       if (!s.busy && s.panel && !visible(s.panel)) {
         const replacement = viewer(s);
-        if (replacement) s.panel = replacement;
+        if (replacement) {
+          s.panel = replacement;
+          maskChat(s,replacement);
+        }
         else if (thread() === s.thread) return stop();
       }
+      if (!s.busy && !s.mask?.isConnected && visible(s.panel) && reconnect(s)) maskChat(s,s.panel);
       if (!host.isConnected && document.documentElement) document.documentElement.append(host);
       if (host.isConnected && !host.matches(":popover-open") && !document.fullscreenElement) host.showPopover();
     },250);
