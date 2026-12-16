@@ -326,19 +326,21 @@
 
   function refreshHistory(s, direction) {
     const batch = collect(s.list).filter(v => !s.panel?.contains(v.element));
+    const oldest = s.items[0];
     const mounted = new Set(merge(s,batch,direction || s.lastTravel || 0));
+    if (s.panel && oldest !== s.items[0]) s.loadedBehindViewer = true;
     const first = s.items.findIndex(item=>mounted.has(item));
     const last = s.items.findLastIndex(item=>mounted.has(item));
     if (first >= 0) s.range = {first:s.items[first],last:s.items[last]};
   }
 
-  async function seek(s, direction) {
+  async function seek(s, direction, timeout = direction < 0 ? 25000 : 5000) {
     const scroll = s.scroll;
     const start = scroll.scrollTop;
     const anchor = s.current.element;
     const top = anchor.getBoundingClientRect().top;
-    const deadline = performance.now() + (direction < 0 ? 25000 : 5000);
-    const search = s.search = { cancelled:false };
+    const deadline = performance.now() + timeout;
+    const search = s.search = { direction, cancelled:false };
     const running = () => valid(s) && !search.cancelled && performance.now() < deadline &&
       (s.panel ? visible(s.panel) : thread() === s.thread);
     try {
@@ -360,7 +362,7 @@
   // concurrently. A virtualized target may be newer than the mounted rows
   // even when the requested direction is "previous".
   async function scanHistory(s, direction, running, filling) {
-    let moved = 0, retries = 0, reversals = 0;
+    let moved = 0, retries = 0, reversals = 0, resets = 0;
     while (running()) {
       if (!reconnect(s)) break;
       refreshHistory(s,moved);
@@ -392,6 +394,16 @@
       if (Math.abs(scroller.scrollTop - top) > 1) {
         retries = 0;
         await delay(110);
+        // A locked Direct thread can reset scrollTop on every frame.
+        // Measuring immediately after scrollBy alone looks like progress.
+        if (!running()) return;
+        if (height === scroller.scrollHeight && Math.abs(scroller.scrollTop-top)<2 &&
+            (!mounted || usable(s,frontier))) {
+          if (++resets >= 2) {
+            if (s.panel && travel < 0) s.scrollPinned = true;
+            break;
+          }
+        } else resets = 0;
         continue;
       }
 
@@ -610,7 +622,14 @@
   }
 
   async function step(s, direction) {
-    if (s.busy || !valid(s) || document.fullscreenElement) return;
+    if (!valid(s) || document.fullscreenElement) return;
+    if (s.busy) {
+      if (s.search?.direction === -direction) {
+        s.search.cancelled = true;
+        s.reverse = direction;
+      }
+      return;
+    }
     s.busy = true;
     s.cancelled = false;
     ++s.generation;
@@ -625,13 +644,26 @@
       const liveChat = reconnect(s) && visible(s.scroll);
       if (liveChat) refreshHistory(s,0);
       let target = adjacent(s,direction);
-      if (liveChat && !usable(s,target)) target = await seek(s,direction);
-      // Never dismiss the viewer to look for a possible next message.
-      if (!target || s.cancelled || !valid(s) || !visible(s.panel)) return;
+      const older = direction < 0;
+      const canProbe = older && (!s.loadedBehindViewer || s.scrollPinned);
+      if (liveChat && !usable(s,target)) {
+        // First try without interrupting playback. If this viewer has never
+        // allowed pagination, don't spend the whole search budget here.
+        const probeTime = s.loadedInChat ? 300 : 1050;
+        target = await seek(s,direction,canProbe ? probeTime : undefined);
+      }
+      if (s.cancelled || !valid(s) || !visible(s.panel)) return;
+      // Some Direct routes suspend or unmount the conversation until the
+      // modal is dismissed. Retry only at the older edge, under the same
+      // visual cover used for a normal switch, with a way back to this card.
+      const recentlyTried = s.retryEdge === s.current && performance.now() < s.retryEdgeAfter;
+      const unlock = !target && older && (!liveChat || !s.loadedBehindViewer || s.scrollPinned) &&
+        (!liveChat || usable(s,s.current)) && !recentlyTried;
+      if (!target && !unlock) return;
       reveal = await holdView(s);
       if (!valid(s)) return closeSession(s);
       // Instagram can recycle the row while Chrome takes the snapshot.
-      if (liveChat && !usable(s,target)) {
+      if (target && liveChat && !usable(s,target)) {
         if (!reconnect(s)) return;
         refreshHistory(s,0);
         if (!usable(s,target)) return;
@@ -644,14 +676,27 @@
         return reportProblem(s, "Could not return to the chat");
       }
       s.panel = null;
-      if (!usable(s,target)) target = await seek(s,direction);
+      if (unlock) {
+        // Re-evaluate the scroll container after Instagram restores the
+        // thread. It may now be a different ancestor of the same card.
+        refreshHistory(s,0);
+        if (usable(s,s.current)) Object.assign(s,scopeFor(s.current.element));
+        target = await seek(s,direction,4000);
+        if (target) {
+          s.loadedInChat = true;
+          s.retryEdge = null;
+        } else if (!s.cancelled) {
+          s.retryEdge = s.current;
+          s.retryEdgeAfter = performance.now()+8000;
+        }
+      } else if (!usable(s,target)) target = await seek(s,direction);
       if (!valid(s)) return closeSession(s);
       if (target && await openItem(s,target)) {
         changed = true;
         s.cover.hidden = true;
       } else {
         await restoreViewer(s);
-        if (s.cancelled && s.panel) s.cover.hidden = true;
+        if ((s.cancelled || (unlock && !target)) && s.panel) s.cover.hidden = true;
         else reportProblem(s, target ? "Could not open this item" : "No more items loaded");
       }
     } catch {
@@ -668,7 +713,11 @@
         s.loader.remove();
         s.host.removeAttribute("aria-busy");
         s.busy = false;
-        if (valid(s) && !s.cancelled) {
+        const reverse = s.reverse;
+        s.reverse = null;
+        if (reverse && valid(s) && visible(s.panel)) {
+          queueMicrotask(()=>step(s,reverse));
+        } else if (valid(s) && !s.cancelled) {
           fillReady(s);
           scheduleFill(s,500);
         }
@@ -760,6 +809,7 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         s.search.cancelled = true;
+        s.reverse = null;
         return;
       }
       if (!active() || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || editable(e)) return;
@@ -788,6 +838,9 @@
       e.stopImmediatePropagation();
       const now = performance.now();
       if (s.busy) {
+        if (s.search?.direction === -Math.sign(e.deltaY) && Math.abs(e.deltaY)*(e.deltaMode ? 48 : 1)>=36) {
+          step(s,Math.sign(e.deltaY));
+        }
         last = now;
         swiped = true;
         distance = e.deltaY;
