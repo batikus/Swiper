@@ -1,4 +1,4 @@
-# Swiper 1.0.4 for Chrome
+# Swiper 1.1.0 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
@@ -37,9 +37,9 @@ The scan looks for visible HTML videos in regular windows and may include previe
 1. Open a photo or Reel from a conversation on Instagram Web. When Swiper detects the viewer, a counter and two arrows appear on the right.
 2. **Scroll up** or press **↑** for older items. **Scroll down** or press **↓** for newer ones. Over the comments column the wheel scrolls only comments, even at the ends. Arrow keys still work there unless you are typing. You can also use ←, →, or a vertical swipe.
 3. At the oldest loaded photo or Reel, press **↑** again. Swiper scrolls up to request older messages, crossing text-only sections until it finds media or the site stops loading. The counter updates as more items appear.
-4. During a search, press **Esc** or **Back to chat**. If loading is slow, try the arrow again. Closing the viewer or changing conversations ends the session.
+4. Click **Cancel** at the bottom center or press **Esc** to stop searching. The Reel keeps playing if the chat is available behind the viewer. **End of chat** briefly appears at the newest item. Search stops after four seconds for newer messages or 25 seconds for older ones.
 
-Swiper holds the previous frame until the next item is ready, then fades it out. With reduced motion enabled, the switch is immediate. If no video frame appears within about four seconds, Swiper reveals Instagram’s controls so you can start playback. Temporary frames stay in memory only during the switch.
+Swiper keeps the previous frame visible while the next player loads. Newer Reels slide up and older ones slide down over 280 ms. Controls and comments stay in place. With reduced motion enabled, the switch is immediate. If no video frame appears within about four seconds, Swiper reveals Instagram’s controls so you can start playback. Temporary frames stay in memory only during the switch.
 
 If navigation stalls, check the message next to **Swiper**. “Could not return to the chat” means Instagram did not restore the conversation. “Could not open this item” means the preview did not open the viewer. Try pressing the arrow again in either case.
 

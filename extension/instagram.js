@@ -119,6 +119,7 @@
     if (!s || session !== s) return;
     session = null;
     clearInterval(s.monitor);
+    clearTimeout(s.notice);
     s.releaseView?.();
     s.events.abort();
     s.host?.remove();
@@ -167,16 +168,67 @@
     return now && now.action === item.action && now.key === item.key;
   }
 
-  // Step through the scroll container instead of jumping to a single edge.
-  // Wait there for Instagram's lazy loader, including pages of text only.
+  function adjacent(s, direction) {
+    return s.items[s.items.indexOf(s.current) + direction];
+  }
+
+  function showCount(s, notice) {
+    clearTimeout(s.notice);
+    s.count.textContent = notice || (s.items.indexOf(s.current)+1) + " / " + s.items.length;
+    if (notice) s.notice = setTimeout(() => showCount(s), 1500);
+  }
+
+  function atLatest(scroll) {
+    const reverse = getComputedStyle(scroll).flexDirection === "column-reverse";
+    return reverse ? scroll.scrollTop >= -2 : scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 2;
+  }
+
+  // Search behind the open Reel. Keep the current player running, and do
+  // not create a view transition until there is another item to open.
   async function seek(s, direction) {
+    const scroll = s.scroll;
+    const start = scroll.scrollTop;
+    const anchor = s.current.element;
+    const top = anchor.getBoundingClientRect().top;
+    const deadline = performance.now() + (direction > 0 ? 4000 : 25000);
+    const search = s.search = { cancelled:false };
+    const running = () => valid(s) && !search.cancelled && performance.now() < deadline &&
+      (s.panel ? visible(s.panel) : thread() === s.thread);
+    try {
+      const target = await findAdjacent(s, direction, running);
+      if (running() && target) return target;
+      if (valid(s) && scroll.isConnected) {
+        const offset = anchor.isConnected ? anchor.getBoundingClientRect().top - top : start - scroll.scrollTop;
+        if (Math.abs(offset)>1) scroll.scrollBy({top:offset, behavior:"instant"});
+      }
+      if (s.panel && !search.cancelled) {
+        showCount(s, performance.now() >= deadline ? "Search stopped" :
+          direction > 0 ? "End of chat" : "No more items loaded");
+      }
+    } finally {
+      s.search = null;
+      s.cancel.hidden = true;
+      s.host.removeAttribute("data-searching");
+    }
+  }
+
+  async function findAdjacent(s, direction, running) {
     let advanced = false;
-    while (valid(s) && thread() === s.thread) {
+    const refresh = () => {
+      const batch = collect(s.list).filter(item => !s.panel?.contains(item.element));
+      merge(s, batch, advanced ? direction : 0);
+      return adjacent(s,direction);
+    };
+    while (running()) {
       if (!reconnect(s)) break;
-      merge(s, collect(s.list), advanced ? direction : 0);
-      const target = s.items[s.items.indexOf(s.current) + direction];
+      const target = refresh();
       if (usable(s, target)) return target;
       const scroller = s.scroll;
+      // The newest edge has no older-history loader. In particular, never
+      // nudge this edge back and forth while a persistent spinner is present.
+      if (direction > 0 && !advanced && !target && atLatest(scroller)) break;
+      s.cancel.hidden = false;
+      s.host.setAttribute("data-searching", "");
       const start = scroller.scrollTop, height = scroller.scrollHeight;
       const edge = direction < 0 ? s.list.firstElementChild : s.list.lastElementChild;
       const delta = Math.max(180, Math.floor(scroller.clientHeight * .8));
@@ -186,23 +238,32 @@
         await delay(125);
         continue;
       }
+      if (direction > 0) {
+        // A virtualized list may still be mounting the newest rows.
+        const moved = () => height !== scroller.scrollHeight || !scroller.isConnected ||
+          Math.abs(scroller.scrollTop - start) > 2 || (edge && !edge.isConnected);
+        await waitFor(s, () => !running() || moved(), 420);
+        if (!running()) return;
+        if (moved()) continue;
+        const next = refresh();
+        return usable(s,next) ? next : undefined;
+      }
       // Some loaders need a new intersection if the first message was
       // already on screen before the viewer opened.
       scroller.scrollBy({top:-direction * 54, behavior:"instant"});
       await delay(70);
-      if (!valid(s) || thread() !== s.thread) return;
+      if (!running()) return;
       scroller.scrollBy({top:direction * 54, behavior:"instant"});
       const progress = () => {
-        if (thread() !== s.thread || !scroller.isConnected || scroller.scrollHeight !== height ||
+        if (!running() || !scroller.isConnected || scroller.scrollHeight !== height ||
           Math.abs(scroller.scrollTop - start) > 2 || (edge && !edge.isConnected)) return true;
-        merge(s, collect(s.list), direction);
-        return usable(s, s.items[s.items.indexOf(s.current)+direction]);
+        return usable(s, refresh());
       };
       let changed = await waitFor(s, progress, 3800);
-      if (!changed && valid(s) && [...scroller.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible)) {
+      if (!changed && running() && [...scroller.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible)) {
         changed = await waitFor(s, progress, 12000);
       }
-      if (!changed) break;
+      if (!changed || !running()) break;
       await delay(120);
     }
   }
@@ -291,6 +352,7 @@
   async function holdView(s) {
     const media = mainMedia(s.panel);
     const canvas = s.preview;
+    let captured = false;
     if (media && !media.mediaKeys) {
       const rect = media.getBoundingClientRect();
       const style = getComputedStyle(media);
@@ -302,17 +364,23 @@
       Object.assign(canvas.style, {left:rect.left+"px", top:rect.top+"px", width:rect.width+"px",
         height:rect.height+"px", objectFit:style.objectFit, objectPosition:style.objectPosition});
       // Local fallback only. Never read or export canvas pixels.
-      try { canvas.getContext("2d").drawImage(media,0,0,canvas.width,canvas.height); } catch {}
+      try {
+        canvas.getContext("2d").drawImage(media,0,0,canvas.width,canvas.height);
+        captured = Boolean(canvas.width && canvas.height);
+      } catch {}
     }
+    const motion = [];
     let transition, sheet, fade;
     s.releaseView = () => {
+      for (const animation of motion) animation.cancel();
+      s.stage.hidden = true;
+      s.cover.prepend(canvas);
       transition?.skipTransition();
       if (sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter(item => item !== sheet);
       canvas.width = canvas.height = 0;
       s.releaseView = null;
     };
-    if (!document.startViewTransition || !s.panel || document.hidden) return;
-    try {
+    if (document.startViewTransition && s.panel && !document.hidden) try {
       sheet = new CSSStyleSheet();
       sheet.replaceSync(`
         :root { view-transition-name:root!important }
@@ -320,7 +388,7 @@
         ::view-transition { pointer-events:none }
         ::view-transition-group(root),::view-transition-new(root) { animation:none; mix-blend-mode:normal }
         ::view-transition-old(root) { z-index:2; mix-blend-mode:normal;
-          animation:swiperCrossfade 110ms ease-out both paused, swiperProgress 150ms 1s forwards }
+          animation:swiperCrossfade 90ms ease-out both paused, swiperProgress 150ms 1s forwards }
         @keyframes swiperCrossfade { from{opacity:1} to{opacity:0} }
         @keyframes swiperProgress { from{clip-path:inset(0)} to{clip-path:inset(0 0 60px)} }
       `);
@@ -328,11 +396,30 @@
       transition = document.startViewTransition(() => {});
       await transition.ready;
       fade = document.getAnimations().find(a => a.animationName === "swiperCrossfade");
-    } catch { return; }
-    return async () => {
-      if (fade?.playState !== "paused" || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-      fade.play();
-      await Promise.race([fade.finished.catch(() => {}), delay(180)]);
+    } catch { /* The canvas also works when a site interrupts the transition. */ }
+    return async direction => {
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      const next = mainMedia(s.panel);
+      if (captured && next && !next.error) {
+        // Move only the media. Clip the two surfaces at their shared edge
+        // so neither the comments nor the browser controls slide along.
+        const rect = next.getBoundingClientRect();
+        Object.assign(s.stage.style, {left:rect.left+"px", top:rect.top+"px",
+          width:rect.width+"px", height:rect.height+"px"});
+        Object.assign(canvas.style, {left:"0", top:"0", width:"100%", height:"100%"});
+        s.stage.append(canvas);
+        s.stage.hidden = false;
+        const timing = {duration:280, easing:"cubic-bezier(.22,.72,.24,1)", fill:"both"};
+        motion.push(canvas.animate([
+          {transform:"translateY(0)"}, {transform:"translateY("+(-100*direction)+"%)"}
+        ],timing));
+        motion.push(next.animate([
+          {translate:"0 "+(100*direction)+"%", clipPath:direction > 0 ? "inset(0 0 100% 0)" : "inset(100% 0 0 0)"},
+          {translate:"0 0%", clipPath:"inset(0 0 0 0)"}
+        ],timing));
+      }
+      if (fade?.playState === "paused") { fade.play(); motion.push(fade); }
+      await Promise.race([Promise.allSettled(motion.map(a=>a.finished)), delay(400)]);
     };
   }
 
@@ -350,21 +437,30 @@
     s.busy = true;
     s.host.setAttribute("aria-busy","true");
     s.host.removeAttribute("aria-label");
-    let reveal;
+    showCount(s);
+    let reveal, changed = false;
     try {
+      let target = adjacent(s,direction);
+      if (s.panel && s.list.isConnected && visible(s.scroll)) {
+        if (!usable(s,target)) target = await seek(s,direction);
+        if (!target || !valid(s) || !visible(s.panel)) return;
+      } else if (s.panel && !target && direction > 0) {
+        return showCount(s,"End of chat");
+      }
       reveal = await holdView(s);
       if (!valid(s)) return closeSession(s);
       s.cover.hidden = false;
-      s.status.textContent = direction < 0 ? "Searching older messages…" : "Searching newer messages…";
+      s.status.textContent = "";
       if (s.panel && !await dismiss(s)) {
         return reportProblem(s, "Could not return to the chat");
       }
       s.panel = null;
-      const target = await seek(s, direction);
+      if (!usable(s,target)) target = await seek(s,direction);
       if (!valid(s)) return closeSession(s);
       if (target && await openItem(s,target)) {
+        changed = true;
         s.cover.hidden = true;
-        s.count.textContent = (s.items.indexOf(target)+1) + " / " + s.items.length;
+        showCount(s);
       } else {
         await openItem(s,s.current);
         reportProblem(s, target ? "Could not open this item" : "No more items loaded");
@@ -372,7 +468,8 @@
     } catch {
       reportProblem(s, "Could not switch items");
     } finally {
-      try { if (valid(s) && reveal) await reveal(); }
+      try { if (valid(s) && reveal && changed) await reveal(direction); }
+      catch { /* A replaced player can cancel its animation mid-slide. */ }
       finally {
         s.releaseView?.();
         s.host.removeAttribute("aria-busy");
@@ -422,24 +519,45 @@
       section{position:absolute;inset:0;background:#101014;pointer-events:auto}
       section[hidden]{display:none}
       canvas{position:absolute;pointer-events:none}
+      .stage{position:absolute;overflow:hidden;pointer-events:none}
       footer{position:absolute;bottom:0;width:100%;height:60px;background:#101014ed;display:flex;align-items:center;justify-content:center;gap:14px;animation:appear .15s .4s backwards}
       @keyframes appear{from{opacity:0}to{opacity:1}}
-      section button{width:auto;height:36px;padding:0 18px;font-size:13px}
+      section button,.cancel{width:auto;height:36px;padding:0 18px;font-size:13px}
+      .cancel{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);background:#50efc3;color:#0c1c23}
+      .cancel[hidden]{display:none}
+      .cancel:hover{background:#a0ffe1}
+      section:not([hidden])~.cancel{bottom:12px}
+      section:has(~.cancel:not([hidden])) footer>*{visibility:hidden}
       output{display:block;color:#becad3}
       @media(max-width:600px){nav{right:6px}button{width:38px;height:38px}}
     </style>
     <section hidden><canvas></canvas><footer><output role="status"></output><button>Back to chat</button></footer></section>
+    <div class="stage" hidden></div>
+    <button class="cancel" hidden title="Cancel search (Esc)">Cancel</button>
     <nav aria-label="Swiper in chat">
       <button title="Previous (↑)" aria-label="Previous item"><svg viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button>
       <span><b>Swiper</b><small aria-live="polite"></small></span>
       <button title="Next (↓)" aria-label="Next item"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
     </nav>`;
     s.cover = root.querySelector("section");
+    s.stage = root.querySelector(".stage");
     s.preview = root.querySelector("canvas");
     s.status = root.querySelector("output");
     s.count = root.querySelector("small");
-    s.count.textContent = (s.items.indexOf(s.current)+1) + " / " + s.items.length;
+    showCount(s);
     const stop = () => closeSession(s);
+    const cancel = () => {
+      if (!s.search) return;
+      s.search.cancelled = true;
+      s.cancel.hidden = true;
+      showCount(s);
+    };
+    s.cancel = root.querySelector(".cancel");
+    s.cancel.onclick = event => {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    };
     globalThis.__swiperStopDirect = stop;
     root.querySelector("section button").onclick = stop;
     root.querySelectorAll("nav button").forEach((btn,i) => {
@@ -451,6 +569,11 @@
     const editable = e => e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]');
     const active = () => valid(s) && !document.fullscreenElement && (!s.cover.hidden || visible(s.panel));
     s.onKey = e => {
+      if (e.isTrusted && e.key === "Escape" && s.search) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return cancel();
+      }
       if (!active() || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || editable(e)) return;
       if (e.key === "Escape") {
         if (!s.cover.hidden) { e.preventDefault(); e.stopImmediatePropagation(); }

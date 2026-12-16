@@ -17,6 +17,7 @@ const ext=path.resolve("extension");
     await c.route("**/*",route=>route.fulfill({contentType:"text/html",body:`<!doctype html>
       <style>
         body{background:red}
+        [role=log]{height:220px;overflow:auto}
         [role=log] button{width:180px;height:180px}
         article{position:fixed;inset:0;background:#d9b670}
         video{width:480px;height:500px;background:black}
@@ -53,6 +54,32 @@ const ext=path.resolve("extension");
     await page.waitForSelector(host);
     await page.waitForFunction(()=>document.querySelector("video")?.readyState>=2);
     await page.waitForTimeout(100);
+    // At the latest message do not even dismiss the player. A search that
+    // has to traverse more text must be cancellable while playback continues.
+    const original=await page.locator("video").elementHandle();
+    const time=await original.evaluate(v=>v.currentTime);
+    await page.keyboard.press("ArrowDown");
+    await page.waitForTimeout(250);
+    assert(await original.evaluate((v,t)=>v.isConnected && !v.paused && v.currentTime>t,time));
+    assert.equal(await page.locator(host+"[aria-busy]").count(),0);
+    await page.evaluate(()=>{
+      const log=document.querySelector('[role=log]');
+      const text=document.createElement("div");
+      text.style.height="7000px";
+      log.append(text);
+    });
+    await page.keyboard.press("ArrowDown");
+    await page.waitForSelector(host+"[data-searching]");
+    await page.waitForTimeout(220);
+    await page.screenshot({path:".test-output/cancel.png"});
+    await page.mouse.click(400,458);
+    await page.waitForSelector(host+":not([aria-busy])",{timeout:650});
+    assert(await original.evaluate(v=>v.isConnected && !v.paused));
+    assert.equal(await page.evaluate(()=>document.querySelector('[role=log]').scrollTop),0);
+    await page.evaluate(()=>{
+      const log=document.querySelector('[role=log]');
+      log.lastElementChild.remove();
+    });
     function colors(bytes){
       const {width,data}=PNG.sync.read(bytes);
       const pixel=x=>data.subarray((width*210+x)*4,(width*210+x)*4+3).toString("hex");
@@ -69,6 +96,12 @@ const ext=path.resolve("extension");
     await cdp.send("Page.startScreencast",{format:"png",everyNthFrame:1});
     await page.keyboard.press("ArrowUp");
     await page.waitForSelector('[data-id="A"]');
+    const detectSlide = direction => page.waitForFunction(dir=>{
+      const frames = document.querySelector("video")?.getAnimations()
+        .flatMap(a=>a.effect.getKeyframes()) || [];
+      return frames.some(frame=>frame.translate?.includes(dir===1?" 100%":"-100%"));
+    },direction);
+    const previousSlide = detectSlide(-1);
     const info=await page.evaluate(()=>document.getAnimations().map(a=>[a.animationName,a.playState]));
     console.log("Transition",info);
     for(let i=0;i<4;i++){
@@ -77,6 +110,7 @@ const ext=path.resolve("extension");
       samples.push(colors(png));
     }
     await page.waitForSelector(host+":not([aria-busy])");
+    await previousSlide;
     await cdp.send("Page.stopScreencast");
     const after=colors(await page.screenshot());
     console.log("Frames",samples.length,Array.from(new Set(samples.map(s=>s.join("/")))));
@@ -92,6 +126,7 @@ const ext=path.resolve("extension");
     assert.equal(await page.evaluate(()=>performance.getEntriesByType("navigation").length),1);
     await page.keyboard.press("ArrowDown");
     await page.waitForSelector('[data-id="B"]');
+    await detectSlide(1);
     await page.waitForSelector(host+":not([aria-busy])");
     assert.deepEqual(colors(await page.screenshot()),before);
     await page.keyboard.press("ArrowUp");

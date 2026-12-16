@@ -105,6 +105,20 @@ const ext = path.resolve("extension");
       await page.keyboard.press("ArrowDown");
       await check(id);
     }
+    // At the latest message a permanent spinner should not initiate another
+    // history load, close the current viewer or freeze rendering.
+    await page.evaluate(()=>{
+      chat.scrollTop=chat.scrollHeight;
+      const progress=document.createElement("div");
+      progress.setAttribute("role","progressbar");
+      chat.prepend(progress);
+      document.querySelector("[role=dialog]").dataset.original="yes";
+    });
+    await page.keyboard.press("ArrowDown");
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('[data-swiper="direct"][aria-busy]').count(),0);
+    assert.equal(await page.locator('[role=dialog][data-original=yes]').count(),1);
+    assert.equal(await page.evaluate(()=>document.adoptedStyleSheets.length),0);
     await page.click('[aria-label="Chiudi"]');
     await page.waitForSelector('[data-swiper="direct"]',{state:"detached"});
     await page.click("#new img");
@@ -143,7 +157,16 @@ const ext = path.resolve("extension");
     await page.keyboard.press("ArrowUp");
     await page.waitForTimeout(300);
     await page.keyboard.press("Escape");
-    await page.waitForSelector('[data-swiper="direct"]',{state:"detached"});
+    await check("same2");
+    await page.keyboard.press("ArrowUp");
+    await page.waitForSelector("[data-swiper][data-searching]");
+    await page.waitForTimeout(200);
+    const vp=page.viewportSize();
+    await page.mouse.click(vp.width/2,vp.height-42);
+    await page.waitForSelector("[data-swiper]:not([aria-busy])",{timeout:700});
+    await check("same2");
+    await page.keyboard.press("ArrowDown");
+    await check("same0");
 
     // A Direct card links to /author/reel/ID, but opens a /p/ID modal on
     // pointerdown. The real close control is a sibling of the dialog.
