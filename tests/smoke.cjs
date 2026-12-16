@@ -60,7 +60,7 @@ async function until(test, name) {
       if (url.pathname === "/clip.webm") return route.fulfill({ contentType:"video/webm", path:path.join(__dirname, "clip.webm") });
       const html = {
         "first.test": video("Ocean", "#156582") + video("Mountain", "#783654") + '<video hidden src="bad"></video>',
-        "second.test": '<iframe src="https://player.test/" style="width:320px;height:200px"></iframe><iframe hidden src="https://player.test/"></iframe>',
+        "second.test": '<iframe allowfullscreen src="https://player.test/" style="width:320px;height:200px"></iframe><iframe hidden src="https://player.test/"></iframe>',
         "player.test": video("Forest", "#295948"),
         "third.test": video("Sunset", "#943823"),
         "clip.test": '<video controls style="width:320px;left:8px" src="/clip.webm" aria-label="Clip"></video>'
@@ -117,6 +117,36 @@ async function until(test, name) {
     await until(async () => !(await state()).title && (await state()).mode === original, "exit");
     assert(await child.locator("video").evaluate(v=>v.controls && !v.hasAttribute("popover") && v.offsetWidth===290));
     assert(await second.locator("iframe").first().evaluate(f=>f.style.width==="320px"));
+
+    async function launch(page, frame, name) {
+      await page.bringToFront();
+      const launcher = frame.locator('[data-swiper="launcher"]');
+      await launcher.waitFor({timeout:3000});
+      await page.screenshot({path:output+"/launcher-"+name+".png"});
+      const rect = await launcher.boundingBox();
+      await page.mouse.click(rect.x + rect.width/2, rect.y + rect.height/2);
+      await check(page,frame,name);
+      assert.equal(await launcher.count(),0);
+    }
+    await first.bringToFront();
+    await first.locator("video").nth(1).evaluate(v=>v.requestFullscreen());
+    await launch(first,first,"Mountain");
+    await first.keyboard.press("ArrowDown");
+    await check(first,first,"Ocean");
+    await first.keyboard.press("ArrowDown");
+    await check(second,child,"Forest");
+    await second.keyboard.press("Escape");
+    await until(async () => !(await state()).title && (await state()).mode === original, "exit native");
+    await child.locator("video").evaluate(v=>{
+      const bar = document.createElement("div");
+      bar.setAttribute("role","toolbar");
+      bar.style.height = "36px";
+      v.parentElement.append(bar);
+      return v.parentElement.requestFullscreen();
+    });
+    await launch(second, child, "Forest");
+    await second.keyboard.press("Escape");
+    await until(async () => !(await state()).title && (await state()).mode === original, "exit toolbar");
 
     // Move the iframe tab to a second window and start from the second video.
     const otherId = await worker.evaluate(async () => {

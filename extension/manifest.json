@@ -1,14 +1,27 @@
 {
   "manifest_version": 3,
-  "name": "Video Swiper",
-  "description": "Browse videos across open tabs in full screen using the mouse wheel, arrow keys, or a swipe.",
+  "name": "Swiper",
+  "description": "Switch between full-screen videos across open tabs or browse photos and Reels in order in Instagram chats.",
   "version": "1.0.0",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "storage"],
   "host_permissions": ["http://*/*", "https://*/*", "file:///*"],
   "background": { "service_worker": "worker.js" },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
+      "all_frames": true,
+      "js": ["fullscreen.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://www.instagram.com/*", "https://instagram.com/*", "https://m.instagram.com/*"],
+      "js": ["instagram.js"],
+      "run_at": "document_start"
+    }
+  ],
   "action": {
-    "default_title": "Video Swiper",
+    "default_title": "Swiper",
     "default_popup": "popup.html"
   },
   "icons": {

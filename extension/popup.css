@@ -40,3 +40,5 @@ footer { padding: 16px 18px }
 .hint { justify-content: center; gap: 5px; margin-top: 14px }
 kbd { border-radius: 5px; border: 1px solid #36424d; padding: 1px 5px; color: #d7e1e9; font: inherit }
 i { width: 1px; height: 12px; background: #36424d; margin: 0 5px }
+footer p { font-size: 12px; color: #b6c3ce; margin: 16px 0 0; padding-top: 12px; border-top: 1px solid #29313a }
+footer p b { display: block; color: #50efc3; margin-bottom: 4px }

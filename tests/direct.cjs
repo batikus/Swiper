@@ -1,0 +1,151 @@
+// All instagram.com requests are intercepted. No login, network or real DM data.
+const { chromium } = require("playwright");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const ext = path.resolve("extension");
+(async () => {
+  const c = await chromium.launchPersistentContext("",{
+    channel:"chromium",headless:true,
+    args:["--disable-extensions-except="+ext,"--load-extension="+ext]
+  });
+  const errors = [];
+  c.on("weberror",e=>errors.push(String(e.error())));
+  try {
+    const page = c.pages()[0];
+    page.setDefaultTimeout(7500);
+    page.on("console",msg=>{ if(msg.type()==="error") console.log(msg.text()); });
+    await c.route("**/*",route=>{
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith(".webm")) return route.fulfill({contentType:"video/webm",path:path.join(__dirname,"clip.webm")});
+      if (url.pathname.endsWith(".svg")) return route.fulfill({contentType:"image/svg+xml",
+        body:'<svg xmlns="http://www.w3.org/2000/svg" width="360" height="360"><rect width="360" height="360" fill="#325568"/><text x="90" y="180" fill="white" font-size="32">'+url.pathname.slice(1,-4)+'</text></svg>'});
+      if (!url.pathname.startsWith("/direct/")) return route.abort();
+      return route.fulfill({contentType:"text/html", body:`<!doctype html>
+        <style>
+          #chat{height:400px;width:500px;overflow-y:auto;overflow-anchor:none}
+          .row{height:190px} .row img{height:160px;width:160px}
+          [role=dialog]{position:fixed;inset:0;background:#111;display:grid;place-items:center}
+          [role=dialog] img,[role=dialog] video{width:500px}
+          [aria-label=Chiudi]{position:fixed;top:10px;right:10px}
+        </style>
+        <nav><img src="/outside.svg"></nav>
+        <main><div id="chat" role="log"></div></main>
+        <script>
+          const chat = document.querySelector("#chat");
+          let page=0, busy=false;
+          function row(id,type) {
+            const row=document.createElement("div");
+            row.className="row";
+            row.dataset.messageId=id;
+            if(!type){ row.innerText="Text"; return row; }
+            const el=document.createElement(type==="reel" ? "a" : "div");
+            if(type==="reel")el.href="/reel/"+id+"/";
+            else el.setAttribute("role","button");
+            el.id=id;
+            el.innerHTML='<img src="/'+id+'.svg">';
+            el.onclick=e=>{
+              e.preventDefault();
+              const panel=document.createElement("div");
+              panel.setAttribute("role","dialog");
+              panel.dataset.current=id;
+              panel.innerHTML='<button aria-label="Chiudi">X</button>'+
+                (type==="reel"?'<video controls muted autoplay src="/demo.webm"></video>':'<img src="/'+id+'.svg">');
+              panel.querySelector("button").onclick=()=>panel.remove();
+              document.body.append(panel);
+            };
+            row.append(el);
+            return row;
+          }
+          chat.append(row("middle","photo"),row("new","reel"),row("last","photo"));
+          chat.scrollTop=100;
+          chat.onscroll=()=>{
+            if(chat.scrollTop>1 || page>=3 || busy)return;
+            busy=true;
+            setTimeout(()=>{
+              const height=chat.scrollHeight;
+              page++;
+              chat.prepend(row("txt"+page),page===2?row("text"):row("old"+page,"reel"),row("other"+page));
+              chat.dataset.page=page;
+              chat.scrollTop=chat.scrollHeight-height;
+              busy=false;
+            },page===2 ? 4200 : 180);
+            if (page===2) {
+              const spinner = document.createElement("span");
+              spinner.setAttribute("role","progressbar");
+              spinner.style.position="absolute";
+              spinner.textContent="Loading…";
+              chat.append(spinner);
+              setTimeout(()=>spinner.remove(),4300);
+            }
+          };
+        </script>`});
+    });
+    async function check(id) {
+      await page.waitForSelector('[role=dialog][data-current="'+id+'"]');
+      await page.waitForSelector('[data-swiper="direct"]');
+      await page.waitForTimeout(140);
+      assert.equal(await page.locator("[role=dialog]").count(),1);
+      console.log("Direct",id,await page.locator("#chat").getAttribute("data-page"));
+    }
+    await page.goto("https://www.instagram.com/direct/t/123/");
+    await page.click("#middle img");
+    await check("middle");
+    await page.screenshot({path:".test-output/direct.png"});
+    await page.keyboard.press("ArrowRight");
+    await check("new");
+    await page.mouse.move(640,350);
+    await page.mouse.wheel(0,-120);
+    await check("middle");
+    await page.keyboard.press("ArrowUp");
+    await check("old1");
+    await page.keyboard.press("ArrowUp");
+    await check("old3");
+    assert.equal(await page.locator("#chat").getAttribute("data-page"),"3");
+    for (const id of ["old1","middle","new","last"]) {
+      await page.keyboard.press("ArrowDown");
+      await check(id);
+    }
+    await page.click('[aria-label="Chiudi"]');
+    await page.waitForSelector('[data-swiper="direct"]',{state:"detached"});
+    await page.click("#new img");
+    await check("new");
+    await page.evaluate(()=>history.pushState({},"","/direct/t/456/"));
+    await page.waitForSelector('[data-swiper="direct"]',{state:"detached"});
+
+    // Replace the entire message window on every load. Between two Reels
+    // the site displays only text, with the same scrollHeight as before.
+    await page.goto("https://www.instagram.com/direct/t/987/");
+    await page.evaluate(()=>{
+      chat.onscroll=null;
+      function render(n) {
+        chat.dataset.page=n;
+        const content = n===1 ? row("text") : row("same"+n,n ? "reel" : "photo");
+        chat.replaceChildren(row("before"+n),content,row("after"+n),row("more"+n));
+        chat.scrollTop=150;
+      }
+      render(0);
+      chat.onscroll=()=>{
+        const n = Number(chat.dataset.page);
+        const next = chat.scrollTop <= 1 ? n+1 : chat.scrollTop >= 359 ? n-1 : n;
+        if (next === n || next < 0 || next > 2 || busy) return;
+        busy=true;
+        setTimeout(()=>{render(next); busy=false;},150);
+      };
+    });
+    await page.click("#same0 img");
+    await check("same0");
+    await page.keyboard.press("ArrowUp");
+    await check("same2");
+    await page.keyboard.press("ArrowDown");
+    await check("same0");
+    await page.keyboard.press("ArrowUp");
+    await check("same2");
+    await page.keyboard.press("ArrowUp");
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-swiper="direct"]',{state:"detached"});
+    assert.deepEqual(errors,[]);
+    console.log("OK");
+  } catch(e) { console.log(errors); throw e; }
+  finally {await c.close();}
+})();

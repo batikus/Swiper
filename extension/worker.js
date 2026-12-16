@@ -52,8 +52,8 @@ async function inspect(tab) {
   return videos.sort((a, b) => Number(b.playing) - Number(a.playing) || b.area - a.area);
 }
 
-async function scan() {
-  const current = await chrome.windows.getCurrent();
+async function scan(windowId) {
+  const current = windowId == null ? await chrome.windows.getCurrent() : await chrome.windows.get(windowId);
   const tabs = await chrome.tabs.query({ windowType: "normal" });
   const here = tabs.find(t => t.active && t.windowId === current.id);
   const items = (await Promise.all(tabs
@@ -156,19 +156,31 @@ async function move(show, step, start = false) {
   throw new Error("The videos are no longer available. Refresh the list.");
 }
 
+async function start(items, index) {
+  if (!items?.[index]) throw new Error("Select a video.");
+  await Promise.allSettled(items.filter(v => v.playing && v.id !== items[index].id)
+    .map(v => leaf(v, "pause")));
+  return move({ items, index, windows: {} }, 1, true);
+}
+
 async function handle(message, sender) {
   const show = await session();
+  if (message.action === "fromPlayer" && sender.tab) {
+    if (show) throw new Error("Swiper is already active");
+    const { items } = await scan(sender.tab.windowId);
+    const index = items.findIndex(v => v.tab === sender.tab.id &&
+      v.chain.at(-1).doc === sender.documentId && v.requested);
+    if (index < 0) throw new Error("Video unavailable");
+    // Keep the site's fullscreen active throughout discovery. For tab changes
+    // hand over to Chrome window fullscreen only once, on explicit activation.
+    const tab = await chrome.tabs.get(sender.tab.id);
+    if (!tab.active || !await leaf(items[index], "takeOver")) throw new Error("Exited full screen");
+    return start(items, index);
+  }
   if (sender.url === chrome.runtime.getURL("popup.html")) {
     if (message.action === "scan") return show ? { running: true } : scan();
     if (message.action === "stop") return finish(show);
-    if (message.action === "start" && !show) {
-      const { items, index } = message;
-      if (!items?.[index]) throw new Error("Select a video.");
-      // Avoid simultaneous audio in the background when starting the queue.
-      await Promise.allSettled(items.filter(v => v.playing && v.id !== items[index].id)
-        .map(v => leaf(v, "pause")));
-      return move({ items, index, windows: {} }, 1, true);
-    }
+    if (message.action === "start" && !show) return start(message.items, message.index);
     return;
   }
   if (!show || sender.tab?.id !== show.current.tab || message.id !== show.current.id

@@ -1,42 +1,52 @@
-# Video Swiper for Chrome
+# Swiper 1.0.0 for Chrome
 
-Switch videos with the mouse wheel, arrow keys, or a vertical swipe. Chrome stays in full screen while you move between tabs.
+Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
-## Installation
+## Upgrading from Video Swiper
 
-1. Extract `Video-Swiper.zip` to a permanent folder or use the project directory.
-2. Open `chrome://extensions` in Chrome 116 or later and turn on **Developer mode**.
+If you loaded the extension from this project, open `chrome://extensions` and click **Reload** on Video Swiper. The name changes to **Swiper**. Refresh any open video and Instagram pages to enable the new controls.
+
+If you extracted a previous ZIP elsewhere, replace the files in the original `extension` folder before clicking **Reload**. Keep only one copy active.
+
+## First installation
+
+1. Extract `Swiper.zip` to a permanent folder or use the project directory.
+2. In Chrome 116 or later, open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and select the **extension** folder containing `manifest.json`.
-4. You can pin Video Swiper to the toolbar from the Chrome extensions menu.
+4. Refresh any open pages. You can pin Swiper to the toolbar.
 
-## Playback
+## Videos across tabs
 
-Open the pages containing the videos and click the Video Swiper icon. The popup selects the first video in the active tab when available. Choose a different video from the list if you like, then click **Start in full screen**.
+Enter full screen using the video player. Move the pointer and click **Swiper** in or just above the controls at the bottom right. Swiper starts with the current video and uses Chrome’s full-screen window to switch tabs. You may briefly see the page during the first switch. F11 alone does not activate the button.
 
-The scan covers tabs in regular windows, starting with the current window. Within a tab, playing videos come first, followed by larger videos. The list wraps around after the last video and stays fixed throughout the session. To include new tabs, press Esc and reopen the popup.
+You can also choose a starting video in the extension popup and click **Start in full screen**. Swiper pauses other playing videos it finds and pauses each video as you leave it. The list wraps around after the last video. Exit and restart to include new tabs.
 
 | Control | Action |
 | --- | --- |
-| Wheel down, ↓, Page Down, or swipe up on the touchscreen | Next video |
-| Wheel up, ↑, Page Up, or swipe down on the touchscreen | Previous video |
+| Wheel down, ↓, Page Down, or swipe up | Next |
+| Wheel up, ↑, Page Up, or swipe down | Previous |
 | Space or click the center | Play or pause |
-| ← and → | Seek backward or forward five seconds, if available |
+| ← and → | Seek backward or forward five seconds |
 | M | Mute or unmute |
-| Esc or × | Exit and restore the windows |
+| Esc or × | Exit Swiper and restore the windows |
 
-Swiper pauses other playing videos it finds at startup and pauses each video as you leave it. When you exit, the current video keeps its playback state and the others stay paused.
+The scan looks for visible HTML videos in regular windows and may include previews. Some protected or custom players, suspended tabs, and internal browser pages may be inaccessible. Check access to the site and any embedded player domain. For local files, enable **Allow access to file URLs** in the extension details.
 
-## Missing videos
+## Instagram Direct
 
-- Start playback on the site and click **Refresh list** in the popup. If Chrome blocks autoplay, click the video.
-- Allow the extension to access the site and any embedded player domain. For local files, enable **Allow access to file URLs** in the extension details.
-- The scan looks for visible HTML `video` elements that have loaded or have a source. It may miss suspended tabs, internal Chrome pages, hidden frames, and certain custom or protected players. Visible previews may appear in the list.
-- Use the Video Swiper controls to switch videos. Switching tabs manually ends the session.
+1. Open a photo or Reel from a conversation on Instagram Web. When Swiper detects the viewer, a counter and two arrows appear on the right.
+2. Press **↑ or ←** for older messages and **↓ or →** for newer ones. You can also scroll over the media or swipe vertically. You can leave the extension popup closed.
+3. At the oldest loaded photo or Reel, press **↑** again. Swiper scrolls up to request older messages, crossing text-only sections until it finds media or the site stops loading. The counter updates as more items appear.
+4. During a search, press **Esc** or **Back to chat**. If loading is slow, try the arrow again. Closing the viewer or changing conversations ends the session.
+
+Swiper uses Instagram’s own controls to switch items. A search may change the scroll position in the open conversation. Instagram’s usual view tracking applies. Detection depends on the web interface and the messages Instagram exposes. Some previews, disappearing media, and links that open in separate tabs may be unavailable.
 
 ## Data and permissions
 
-Video Swiper needs site access to find videos in open tabs and embedded frames. Scanning starts when you open the popup or refresh the list. The extension stores titles, domains, tab references, and window state temporarily in `chrome.storage.session` and clears the queue on exit. It does not download videos, send data to a server, or require an account.
+Full-screen detection requires site access. The button or popup starts scanning for videos. During playback, Swiper keeps titles, domains, player references, and window state in `chrome.storage.session` and clears the queue on exit.
+
+Direct keeps media references in tab memory during navigation. Swiper does not export your history, use private APIs, send data to external services, or require another account.
 
 ## Development tests
 
-With Node.js and Playwright installed, run `npx playwright install chromium --no-shell` from the project root, then `node tests/smoke.cjs`. The test uses a temporary profile, simulated pages, canvas streams, and a synthetic 30-second WebM clip.
+With Node.js and Playwright installed, run `npx playwright install chromium --no-shell` to install the full browser. From the project root, run `node tests/smoke.cjs`, `node tests/direct.cjs`. Tests use temporary profiles. Direct tests intercept requests and simulate chats without a real Instagram account.

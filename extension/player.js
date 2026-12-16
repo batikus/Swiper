@@ -1,6 +1,6 @@
 // Injected on demand in the isolated world. Repeated scans reuse one listener.
 (() => {
-  const instance = "__videoSwiperV1";
+  const instance = "__swiperScan";
   if (globalThis[instance]) return globalThis[instance]();
 
   const ids = new WeakMap();
@@ -53,7 +53,8 @@
       const id = ids.get(video);
       videos.set(id, new WeakRef(video));
       found.push({
-        id, area: Math.round(width * height), playing: !video.paused && !video.ended,
+        id, requested: video === globalThis.__swiperStartVideo,
+        area: Math.round(width * height), playing: !video.paused && !video.ended,
         duration: Number.isFinite(video.duration) ? Math.round(video.duration) : null,
         label: (video.getAttribute("aria-label") || video.title || "").trim().slice(0, 160)
       });
@@ -252,6 +253,7 @@
     const target = child === null ? videos.get(id)?.deref() :
       findElements("iframe,frame").find(f => f.contentWindow && f.contentWindow === window[child]);
     if (!target?.isConnected) return false;
+    globalThis.__swiperStopDirect?.();
     hide(true);
     const state = active = { id, abort: new AbortController(), focus: document.activeElement };
     const listen = (element, event, fn, options) =>
@@ -309,6 +311,12 @@
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
+    if (message.action === "takeOver") {
+      const selected = videos.get(message.id)?.deref();
+      if (!document.fullscreenElement || !selected || selected !== globalThis.__swiperStartVideo) return respond(false);
+      document.exitFullscreen().then(() => respond(true), () => respond(false));
+      return true;
+    }
     if (message.action === "show") return respond(show(message));
     if (message.action === "pause") {
       videos.get(message.id)?.deref()?.pause();
