@@ -205,11 +205,15 @@
       // At a known boundary the other side already has cached neighbours.
       if (s.range?.first === known[0] && s.range?.last !== known.at(-1)) direction = -1;
       else if (s.range?.last === known.at(-1) && s.range?.first !== known[0]) direction = 1;
-      if (direction < 0) known.unshift(...batch);
-      if (direction > 0) known.push(...batch);
+      // Filling a hole between cached pages is not a trip to the beginning
+      // or end of the conversation. Insert next to the last mounted page.
+      if (direction < 0) known.splice(s.range ? known.indexOf(s.range.first) : 0,0,...batch);
+      if (direction > 0) known.splice(s.range ? known.indexOf(s.range.last)+1 : known.length,0,...batch);
     } else {
-      if (matches[first] === known[0]) known.unshift(...batch.slice(0, first));
-      if (matches[last] === known.at(-1)) known.push(...batch.slice(last + 1));
+      // The first and last overlapping cards may be in the middle of the
+      // cache. Never discard previews that appeared beside them late.
+      if (first > 0) known.splice(known.indexOf(matches[first]),0,...batch.slice(0,first));
+      if (last < batch.length-1) known.splice(known.indexOf(matches[last])+1,0,...batch.slice(last+1));
       // Fill gaps left by thumbnails that were absent on the first scan.
       for (let i=first+1; i<last; i++) {
         if (matches[i]) continue;
@@ -376,6 +380,16 @@
       }
       const scroller = s.scroll;
       if (!travel) break;
+      if (retries && travel < 0 && usable(s,s.current)) {
+        // Instagram can move scrolling to a new wrapper without removing
+        // the original list. isConnected alone does not detect this.
+        const scope = scopeFor(s.current.element);
+        if (scope.scroll !== scroller && scope.scroll !== document.scrollingElement) {
+          Object.assign(s,scope);
+          if (s.panel) maskChat(s,s.panel);
+          continue;
+        }
+      }
       if (moved && moved !== travel && ++reversals > 2) break;
       if (!moved && s.lastTravel === -travel && s.movedAt) {
         // Let the last background request settle before reversing it.
@@ -410,15 +424,21 @@
       // Re-enter the loading zone. Some lists start at the edge, others keep
       // scrollHeight unchanged when a page replaces a page of text.
       if (travel < 0) {
-        const nudge = Math.min(delta, retries ? 360 : 100, Math.max(0, (height - scroller.clientHeight) / 2));
+        // A small nudge can leave the pagination sentinel in view forever.
+        // On the second attempt leave the loading zone for a full viewport,
+        // without reaching the opposite end of a short virtual list.
+        const range = Math.max(0,height - scroller.clientHeight);
+        const nudge = retries && range > scroller.clientHeight
+          ? Math.min(scroller.clientHeight*1.25,range-24)
+          : Math.min(retries ? delta : 100,range/2);
         scroller.scrollBy({top:nudge,behavior:"instant"});
-        await delay(85);
+        await delay(retries ? 200 : 85);
         if (!running()) return;
         // A virtual list may already have replaced this page while we
         // waited. Scan it before another scroll can skip the new rows.
         if ((edge && !edge.isConnected) || scroller.scrollHeight !== height ||
             (mounted && !usable(s,frontier))) continue;
-        scroller.scrollBy({top:-nudge,behavior:"instant"});
+        scroller.scrollTo({top,behavior:"instant"});
         scroller.dispatchEvent(new Event("scroll"));
       }
       const prior = s.items.length;
@@ -429,7 +449,7 @@
         return s.items.length !== prior || (mounted && !usable(s,frontier)) ||
           (!filling && usable(s,adjacent(s,direction)));
       };
-      const wait = travel > 0 ? 520 : retries ? 3200 : 2100;
+      const wait = travel > 0 ? 520 : retries ? 3200 : 650;
       let progress = await waitFor(s,changed,wait);
       if (!progress && travel < 0 && running() && [...scroller.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible)) {
         progress = await waitFor(s,changed,7000);
@@ -461,6 +481,40 @@
       s.panel.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape",code:"Escape",bubbles:true}));
     }
     return waitFor(s, ready, 5500);
+  }
+
+  // The dialog can close before all Direct previews remount. A previously
+  // cached permalink can still be clickable while closer rows are loading.
+  async function verifyNeighbour(s,direction) {
+    const deadline = performance.now()+1800;
+    let checkedGap = false;
+    while (valid(s) && thread() === s.thread && reconnect(s)) {
+      refreshHistory(s,0);
+      const next = adjacent(s,direction);
+      if (!usable(s,next)) return;
+      const a = usable(s,s.current) ? s.current.element.getBoundingClientRect() : null;
+      const b = next.element.getBoundingClientRect();
+      // When the current row has been recycled, the edge of the new page
+      // facing it may still be a placeholder. Wait on that side only.
+      const start = direction < 0 ? b.bottom : (a?.bottom ?? -Infinity);
+      const end = direction < 0 ? (a?.top ?? Infinity) : b.top;
+      if (end <= start) return next;
+      const loading = [...s.list.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(el=>{
+        const r = el.getBoundingClientRect();
+        return visible(el) && r.top < end && r.bottom > start;
+      });
+      if (!loading && (checkedGap || end-start < 120)) return next;
+      if (performance.now() >= deadline) return;
+      // Expose the gap nearest to the current card first, never jump
+      // straight to the distant preview to make it load.
+      if (a && !checkedGap && s.scroll !== document.scrollingElement) {
+        const bounds = s.scroll.getBoundingClientRect();
+        const offset = direction < 0 ? end-bounds.bottom : start-bounds.top;
+        if (Math.abs(offset)>1) s.scroll.scrollBy({top:offset,behavior:"instant"});
+      }
+      checkedGap = true;
+      await delay(loading ? 80 : 240);
+    }
   }
 
   async function openItem(s, item) {
@@ -596,10 +650,12 @@
         Object.assign(canvas.style, {left:"0", top:"0", width:"100%", height:"100%"});
         s.stage.append(canvas);
         s.stage.hidden = false;
-        const timing = {duration:280, easing:"cubic-bezier(.22,.72,.24,1)", fill:"both"};
+        // Give the incoming surface one frame of overlap. Chrome composites
+        // the video and the popover separately under load.
+        const timing = {duration:264, easing:"cubic-bezier(.22,.72,.24,1)", fill:"both"};
         motion.push(canvas.animate([
           {transform:"translateY(0)"}, {transform:"translateY("+(-100*direction)+"%)"}
-        ],timing));
+        ],{...timing,delay:16}));
         motion.push(next.animate([
           {translate:"0 "+(100*direction)+"%", clipPath:direction > 0 ? "inset(0 0 100% 0)" : "inset(100% 0 0 0)"},
           {translate:"0 0%", clipPath:"inset(0 0 0 0)"}
@@ -663,9 +719,10 @@
       reveal = await holdView(s);
       if (!valid(s)) return closeSession(s);
       // Instagram can recycle the row while Chrome takes the snapshot.
-      if (target && liveChat && !usable(s,target)) {
+      if (target && liveChat) {
         if (!reconnect(s)) return;
         refreshHistory(s,0);
+        target = adjacent(s,direction);
         if (!usable(s,target)) return;
       }
       s.cover.hidden = false;
@@ -691,6 +748,7 @@
         }
       } else if (!usable(s,target)) target = await seek(s,direction);
       if (!valid(s)) return closeSession(s);
+      if (target) target = await verifyNeighbour(s,direction);
       if (target && await openItem(s,target)) {
         changed = true;
         s.cover.hidden = true;

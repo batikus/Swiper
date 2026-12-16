@@ -1,4 +1,4 @@
-# Swiper 1.2.3 for Chrome
+# Swiper 1.2.4 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
@@ -38,7 +38,8 @@ The scan looks for visible HTML videos in regular windows and may include previe
 2. **Scroll up** or press **↑** for older items. **Scroll down** or press **↓** for newer ones. Over the comments column the wheel scrolls only comments, even at the ends. Arrow keys still work there unless you are typing. You can also use ←, →, or a vertical swipe.
 3. Swiper scrolls the conversation in the background to prepare up to **20 older Reels**, then looks for another 10 after every 10 you reach. Photos keep their place. If only previews are available, Swiper prepares images and post links. When the video itself is available, Swiper asks Chrome to preload it. The amount downloaded depends on Instagram and Chrome.
 4. Swiper covers the chat with a dark background while the viewer is open. A loading ring appears between the arrows during a switch. Press **Esc** to cancel a search or reverse direction with the wheel or arrow keys to go back.
-5. If Instagram pauses chat loading while the viewer is open, Swiper retries from the chat for up to four seconds, keeping the previous frame visible. If it finds nothing, it tries to reopen the previous item. The Reel may restart from the beginning.
+5. If loading stalls, Swiper briefly scrolls down and back up without opening more Reels. It rechecks message order before switching and waits up to 1.8 seconds for intermediate previews to load.
+6. If Instagram pauses chat loading while the viewer is open, Swiper retries from the chat for up to four seconds, keeping the previous frame visible. If it finds nothing, it tries to reopen the previous item. The Reel may restart from the beginning.
 
 Swiper keeps the previous frame visible while the next player loads. Newer Reels slide up and older ones slide down over 280 ms. Controls and comments stay in place. With reduced motion enabled, the switch is immediate. If no video frame appears within about four seconds, Swiper reveals Instagram’s controls so you can start playback. Temporary frames stay in memory only during the switch.
 
@@ -54,4 +55,4 @@ Direct keeps media references in tab memory during navigation. Swiper does not e
 
 ## Development tests
 
-With Node.js and Playwright installed, run `npx playwright install chromium --no-shell` to install the full browser. From the project root, run `node tests/smoke.cjs`, `node tests/direct.cjs`, `node tests/preload.cjs`, `node tests/mixed.cjs`, `node tests/paging.cjs`, `node tests/transition.cjs`, `node tests/wheel.cjs`. Install `pngjs` for tests that inspect frames during transitions. Tests use temporary profiles. Direct tests intercept requests and simulate chats without a real Instagram account.
+With Node.js and Playwright installed, run `npx playwright install chromium --no-shell` to install the full browser. From the project root, run `node tests/smoke.cjs`, `node tests/direct.cjs`, `node tests/preload.cjs`, `node tests/mixed.cjs`, `node tests/paging.cjs`, `node tests/continuity.cjs`, `node tests/transition.cjs`, `node tests/wheel.cjs`. Install `pngjs` for tests that inspect frames during transitions. Tests use temporary profiles. Direct tests intercept requests and simulate chats without a real Instagram account.
