@@ -99,12 +99,15 @@
     const key = (shared && code(link.pathname)) || id || (link && code(link.pathname)) ||
       (src && new URL(src, location.href).pathname) ||
       background || (card && (element.textContent.trim() || label.trim()));
-    const video = element.matches("video") || action.querySelector("video") ||
+    const clip = action.querySelector('[aria-label="Clip" i]');
+    const video = clip || element.matches("video") || action.querySelector("video") ||
       /reel|video/i.test(label) || /\/reels?\//.test(link?.pathname || "");
     // Unknown shared posts may be Reels. Explicit photos never consume the
     // requested video budget, but keep their position in the conversation.
     const isVideo = !!video || (!!(link || card) && !photo.test(label) && !post);
-    return { element, action, key: key && id + "|" + key, top:box.top, left:box.left, isVideo };
+    const profile = !link && row && action.querySelector('a[href]')?.pathname;
+    return { element, action, key: key && id + "|" + key, top:box.top, left:box.left, isVideo,
+      profile, stable:!!(id || link) };
   }
 
   function collect(list) {
@@ -215,6 +218,27 @@
       const old = known.find(k => !used.has(k) && k.key === v.key && active.get(k.action) !== k.key);
       if (old) { matches[i] = old; used.add(old); }
     });
+    // A Direct share can gain an image URL while the viewer closes. Within
+    // a bounded gap, match its author only when unambiguous on both sides.
+    // Never use an author as a message ID across pages.
+    let anchor = -1;
+    for (let i=0; i<batch.length; i++) {
+      if (!matches[i]) continue;
+      if (anchor>=0 && i>anchor+1) {
+        const left=known.indexOf(matches[anchor]), right=known.indexOf(matches[i]);
+        const stale=known.slice(left+1,right).filter(item=>!used.has(item) && !item.stable);
+        const fresh=batch.slice(anchor+1,i);
+        for (let j=anchor+1; j<i; j++) {
+          const v=batch[j];
+          if (!v.profile || v.stable || fresh.filter(x=>x.profile===v.profile).length!==1) continue;
+          const same=stale.filter(x=>x.profile===v.profile);
+          if (same.length!==1) continue;
+          matches[j]=same[0];
+          used.add(same[0]);
+        }
+      }
+      anchor=i;
+    }
     batch.forEach((v,i) => { if (matches[i]) Object.assign(matches[i], v); });
     const first = matches.findIndex(Boolean);
     const last = matches.findLastIndex(Boolean);
@@ -238,7 +262,13 @@
         const start=i;
         while (!matches[i]) i++;
         const left=known.indexOf(matches[start-1]), right=known.indexOf(matches[i]);
-        if (right===left+1) known.splice(right,0,...batch.slice(start,i));
+        if (right<=left) continue;
+        const stale = known.slice(left+1,right);
+        // A nonempty live run replaces obsolete thumbnail identities between
+        // the same two anchors. Never discard an active or ID-backed card.
+        if (stale.some(item=>item===s.current || item===s.origin || item.stable || used.has(item))) continue;
+        known.splice(left+1,stale.length,...batch.slice(start,i));
+        if (stale.length) trace(s,"reconciled",direction);
       }
     }
     return batch.map((item,i) => matches[i] || item);
@@ -263,9 +293,39 @@
     return s.items[s.items.indexOf(s.current) + direction];
   }
 
+  // Direct can keep the newest and oldest batches mounted but unmount
+  // everything between them while the dialog is open. The middle window
+  // is rendered only when the conversation itself is active again.
+  function insideGap(s,target) {
+    if (!target || !s.range || !usable(s,s.current) || usable(s,target)) return false;
+    const i=s.items.indexOf(target);
+    return i>s.items.indexOf(s.range.first) && i<s.items.indexOf(s.range.last);
+  }
+
+  function exposeNeighbour(s,direction) {
+    if (s.scroll===document.scrollingElement || !usable(s,s.current)) return;
+    const card=s.current.element.getBoundingClientRect();
+    const box=s.scroll.getBoundingClientRect();
+    const offset=direction<0 ? card.top-box.bottom : card.bottom-box.top;
+    if (Math.abs(offset)>1) s.scroll.scrollBy({top:offset,behavior:"instant"});
+    s.lastTravel=direction;
+    s.movedAt=performance.now();
+  }
+
   // Only numeric state and fixed event names. No content, element handles,
   // message keys, URLs, thread IDs or error objects in the DevTools log.
   function trace(s, event, direction = 0, ms = 0) {
+    const scroll = s.scroll;
+    const index = s.items.indexOf(s.current);
+    const card = item => !item ? "-" : !usable(s,item) ? "x" : item.key ? "o" : "?";
+    const state = [index,s.items.length,s.mountedCount ?? 0,
+      s.items.indexOf(s.range?.first),s.items.indexOf(s.range?.last)].join("/");
+    const line = [event,Math.round(ms),state,[card(s.items[index-1]),card(s.current),card(s.items[index+1])].join(""),
+      [Math.round(scroll.scrollTop),scroll.clientHeight,scroll.scrollHeight].join("/"),
+      s.list.querySelectorAll(messageRow).length,Number(loading(s.list))].join(" ");
+    s.log.push(line);
+    if (s.log.length>14) s.log.shift();
+    if (s.debug && !s.debug.hidden) s.debug.textContent = s.log.join("\n");
     console.debug("[Swiper:Direct]", JSON.stringify({
       event, direction, ms:Math.round(ms), known:s.items.length,
       index:s.items.indexOf(s.current), mounted:s.mountedCount,
@@ -553,6 +613,7 @@
       const wait = mode === "handoff" ? 1500 : travel > 0 ? 600 :
         retries ? (mode === "fill" ? 3000 : 1050) : 750;
       const result = await movePage(s,travel,position,deadline,running,atEdge ? wait : 0);
+      if (valid(s) && result !== "page") trace(s,mode+"-"+result,travel,performance.now()-s.movedAt);
       if (!running()) return;
       if (result === "reset") {
         if (++resets >= 2) {
@@ -646,11 +707,7 @@
       if (performance.now() >= deadline) return;
       // Expose the gap nearest to the current card first, never jump
       // straight to the distant preview to make it load.
-      if (a && !checkedGap && s.scroll !== document.scrollingElement) {
-        const bounds = s.scroll.getBoundingClientRect();
-        const offset = direction < 0 ? end-bounds.bottom : start-bounds.top;
-        if (Math.abs(offset)>1) s.scroll.scrollBy({top:offset,behavior:"instant"});
-      }
+      if (a && !checkedGap) exposeNeighbour(s,direction);
       checkedGap = true;
       await delay(loading ? 80 : 240);
     }
@@ -864,7 +921,7 @@
         trace(s,"cooldown",direction,edge.retryAt-performance.now());
         return reportProblem(s,"No new items. Try again shortly");
       }
-      if (liveChat && !usable(s,target)) {
+      if (liveChat && !usable(s,target) && !insideGap(s,target)) {
         const probe = older && !target && !backgroundActive;
         const timeout = edge ? 300 : probe ? 1200 : SEARCH_MS;
         target = await seek(s,direction,timeout);
@@ -896,7 +953,7 @@
         if (!reconnect(s)) return;
         refreshHistory(s,0);
         target = adjacent(s,direction);
-        if (!usable(s,target)) return;
+        if (!usable(s,target) && !insideGap(s,target)) return;
       }
       s.cover.hidden = false;
       maskChat(s,null);
@@ -906,6 +963,7 @@
         return reportProblem(s, "Could not return to the chat");
       }
       s.panel = null;
+      trace(s,"dismissed",direction);
       if (unlock) {
         // Re-evaluate the scroll container after Instagram restores the
         // thread. It may now be a different ancestor of the same card.
@@ -919,12 +977,26 @@
           s.edge = {item:s.current,retryAt:performance.now()+COOLDOWN_MS};
         }
       } else {
-        if (older) await prepareOlder(s,target);
+        refreshHistory(s,0);
+        target=adjacent(s,direction);
+        if (insideGap(s,target)) {
+          trace(s,"remount",direction);
+          exposeNeighbour(s,direction);
+          await waitFor(s,()=>{
+            if (!reconnect(s)) return false;
+            refreshHistory(s,direction);
+            return usable(s,adjacent(s,direction));
+          },1250);
+          target=adjacent(s,direction);
+        } else if (older && target) await prepareOlder(s,target);
         if (s.cancelled) target = null;
         else if (!usable(s,target)) target = await seek(s,direction);
       }
       if (!valid(s)) return closeSession(s);
-      if (target) target = await verifyNeighbour(s,direction);
+      if (target) {
+        target = await verifyNeighbour(s,direction);
+        trace(s,target?"verified":"gap",direction);
+      } else trace(s,"missing",direction);
       if (target && performance.now()<s.stepUntil && await openItem(s,target)) {
         s.hasSwitched = true;
         s.edge = null;
@@ -1005,11 +1077,13 @@
       .stage{position:absolute;overflow:hidden;pointer-events:none}
       output{position:absolute;right:75px;top:50%;transform:translateY(-50%);padding:8px 14px}
       output:empty{display:none}
+      pre{position:absolute;top:10px;left:10px;background:#101014f2;padding:12px;border-radius:8px;font:12px/1.5 monospace}
       @media(max-width:600px){nav{right:6px}button{width:38px;height:38px}}
     </style>
     <section hidden><canvas></canvas></section>
     <div class="stage" hidden></div>
     <output role="status"></output>
+    <pre hidden></pre>
     <nav aria-label="Shared media">
       <button title="Previous (↑)" aria-label="Previous item"><svg viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button>
       <button title="Next (↓)" aria-label="Next item"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
@@ -1018,6 +1092,7 @@
     s.stage = root.querySelector(".stage");
     s.preview = root.querySelector("canvas");
     s.status = root.querySelector("output");
+    s.debug = root.querySelector("pre");
     // Keep the spinner on its own live layer, above the outgoing snapshot.
     const loader = s.loader = document.createElement("div");
     loader.popover = "manual";
@@ -1043,6 +1118,13 @@
     const editable = e => e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]');
     const active = () => valid(s) && !document.fullscreenElement && (!s.cover.hidden || visible(s.panel));
     s.onKey = e => {
+      if (active() && e.isTrusted && !editable(e) && e.key==="F8" && !e.repeat) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        s.debug.hidden = !s.debug.hidden;
+        if (!s.debug.hidden) trace(s,"snapshot");
+        return;
+      }
       if (e.isTrusted && e.key === "Escape" && s.search) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -1131,7 +1213,7 @@
   async function begin(context) {
     closeSession(session);
     const s = session = { ...context, events:new AbortController(), assets:new Map(),
-      origin:context.current, goal:INITIAL, generation:0, retryAfter:0 };
+      origin:context.current, goal:INITIAL, generation:0, retryAfter:0, log:[] };
     s.panel = await waitFor(s, () => viewer(s), 6500);
     if (!s.panel || !valid(s)) return closeSession(s);
     attach(s);

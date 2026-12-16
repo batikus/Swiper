@@ -20,21 +20,30 @@ const ext=path.resolve("extension");
       return route.fulfill({contentType:"text/html",body:`<!doctype html>
       <style>
         main{height:460px;overflow:auto;overflow-anchor:none}
-        a{display:block;height:160px;width:210px}
+        a,.preview{display:block;height:160px;width:210px}
+        .preview a{height:20px}
         [role=dialog]{position:fixed;inset:30px 100px;background:#222}
         video{width:350px;height:420px}
       </style>
       <main role="log"></main>
       <script>
         const chat=document.querySelector("main");
+        const clips=location.pathname.includes("clips");
         const gap=location.pathname.includes("gap"),recycled=location.pathname.includes("recycled");
         window.opened=[];
         let total=0,stuck=false,armed=false,recoveries=0;
         function row(n){
-          const a=document.createElement("a");
-          a.href="/reel/r"+n+"/";
+          const a=document.createElement(clips?"div":"a");
           a.id="r"+n;
-          a.textContent="Reel "+n;
+          if(clips){
+            a.className="preview";
+            a.setAttribute("role","button");
+            a.setAttribute("aria-roledescription","message");
+            a.innerHTML='<a href="/author'+n+'/">Author '+n+'</a><span role="img" aria-label="Clip"></span>';
+          }else{
+            a.href="/reel/r"+n+"/";
+            a.textContent="Reel "+n;
+          }
           a.onclick=e=>{
             e.preventDefault();
             opened.push(n);
@@ -44,6 +53,31 @@ const ext=path.resolve("extension");
             dlg.innerHTML='<video autoplay loop muted src="/clip.webm"></video><button aria-label="Close">X</button>';
             dlg.lastChild.onclick=()=>{
               dlg.remove();
+              if(clips && n===2 && !document.querySelector("#r3")){
+                // The old button has no media URL. Hydration replaces it
+                // and mounts an extra, nearer card between the same anchors.
+                const slot=document.createElement("div");
+                slot.style.height="180px";
+                document.querySelector("#r2").before(slot);
+                setTimeout(()=>{
+                  const loaded=row(4);
+                  loaded.style.backgroundImage="url(/thumb4.jpg)";
+                  document.querySelector("#r4").replaceWith(loaded);
+                  slot.replaceWith(row(3));
+                },100);
+              }
+              // Keep both ends mounted, but unmount the middle window until
+              // the chat actually scrolls after the viewer is dismissed.
+              if(clips && n===5 && opened.includes(8) && document.querySelector("#r4")){
+                const slot=document.createElement("div");
+                slot.style.height="160px";
+                document.querySelector("#r4").replaceWith(slot);
+                chat.onscroll=()=>{
+                  if(document.querySelector("[role=dialog]"))return;
+                  chat.onscroll=null;
+                  setTimeout(()=>slot.replaceWith(row(4)),90);
+                };
+              }
               if(gap && n===2 && !document.querySelector("#r3")){
                 // The old candidate stays connected. Its nearer neighbours
                 // appear only after Direct remounts the conversation.
@@ -69,7 +103,14 @@ const ext=path.resolve("extension");
           while(total<limit)chat.prepend(row(total++));
           chat.scrollTop+=chat.scrollHeight-before;
         }
-        if(gap){
+        if(clips){
+          add(9);
+          document.querySelector("#r3").remove();
+          const loader=document.createElement("div");
+          loader.setAttribute("role","progressbar");
+          loader.style.height="1px";
+          chat.prepend(loader);
+        }else if(gap){
           add(3);
           chat.prepend(row(8),row(7));
         }else{
@@ -88,7 +129,7 @@ const ext=path.resolve("extension");
         chat.scrollTop=chat.scrollHeight;
       </script>`});
     });
-    for (const mode of ["gap","gap-recycled","long"]){
+    for (const mode of ["clips","gap","gap-recycled","long"]){
       await page.goto("https://www.instagram.com/direct/t/"+mode+"/");
       await page.click("#r0");
       const ready=async n=>{

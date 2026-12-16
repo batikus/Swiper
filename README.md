@@ -1,4 +1,4 @@
-# Swiper 1.3.0 for Chrome
+# Swiper 1.3.1 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
@@ -55,6 +55,6 @@ Direct keeps media references in tab memory during navigation. Swiper does not e
 
 ## Development tests
 
-The [technical guide](ARCHITECTURE.md) covers both modes, virtualized messages, and local logs. In the DevTools Console, enable **Verbose** and filter for `[Swiper:Direct]`. Run `node tests/retry.cjs` to reproduce the stall at the fourth Reel.
+The [technical guide](ARCHITECTURE.md) covers both modes, virtualized messages, and local logs. With a Reel open from Direct, press **F8** to toggle session diagnostics. In the DevTools Console, enable **Verbose** and filter for `[Swiper:Direct]`. Run `node tests/continuity.cjs` to simulate preview replacement and `node tests/retry.cjs` for slow pagination.
 
 With Node.js and Playwright installed, run `npx playwright install chromium --no-shell` to install the full browser. From the project root, run `node tests/smoke.cjs`, `node tests/direct.cjs`, `node tests/preload.cjs`, `node tests/mixed.cjs`, `node tests/paging.cjs`, `node tests/continuity.cjs`, `node tests/fifth.cjs`, `node tests/transition.cjs`, `node tests/wheel.cjs`. Install `pngjs` for tests that inspect frames during transitions. Tests use temporary profiles. Direct tests intercept requests and simulate chats without a real Instagram account.

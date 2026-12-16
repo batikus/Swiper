@@ -1,4 +1,4 @@
-# Swiper 1.3.0 · Architecture and debugging
+# Swiper 1.3.1 · Architecture and debugging
 
 ## Where the code runs
 
@@ -62,6 +62,14 @@ A [WebCompat report](https://webcompat.com/issues/212599) describes a virtualize
 
 ## Why navigation could stall after the fourth Reel
 
+In a live Direct test with 1.3.0, the chat had 23 mounted previews but the queue knew about only 22. After returning to the chat, the adjacent card reference was stale. `merge` inserted an intermediate group only when its two boundaries were also consecutive in memory. An obsolete reference between them caused the group to be ignored. `verifyNeighbour` returned no candidate and `restoreViewer` reopened the current Reel. The next attempt could scan the entire list looking for an element Instagram had already replaced.
+
+Version 1.3.1 recognizes previews with a button, profile link, and Clip icon. Between two identified boundaries, `merge` can match a card without an ID if its profile is unique within that segment. It replaces stale references with the visible group while preserving stable IDs, the starting point, and the current card. A profile name alone cannot identify multiple shares by the same author.
+
+While moving toward recent messages, Direct may keep both ends mounted and remove intermediate previews. `insideGap` detects a known card missing between two mounted boundaries. `exposeNeighbour` then brings the area next to the current message into view behind the transition. Swiper waits up to 1.25 seconds for the card to reappear and checks the order again before clicking.
+
+### A separate slow-pagination simulation
+
 In 1.2.6, a Chromium simulation reproduced the stall with four previews and a request requiring 900 ms of active chat time. `prepareOlder` waited at most 260 ms before opening the last card. Reopening the player cancelled the simulated request. On the next gesture, the player stayed at index 3, the fourth Reel.
 
 In 1.3.0, the covered chat uses the shared loader. Page arrival can end the wait immediately. At the boundary, Swiper observes the list for 1.5 seconds without loading signals. If Direct shows activity, preparation can take up to 3.2 seconds in total. A previous successful load with the viewer open applies only to the same boundary card.
@@ -97,6 +105,8 @@ Deadlines use `performance.now()`. The shared budget caps nested waits, so the t
 
 ## Local diagnostics
 
+With the viewer open, **F8** toggles the last 14 session events. Each line shows the event, elapsed milliseconds, indices and counts (`current/known/mounted/first/last`), card states (`previous, current, next`), geometry (`scrollTop/clientHeight/scrollHeight`), recognized row count, and loading indicators. Indices start at zero. The symbols `o`, `x`, `-`, and `?` mean usable, stale, absent, and usable without a key, respectively. The panel starts hidden and closes with the session.
+
 Open **DevTools → Console**, enable **Verbose**, and filter for `[Swiper:Direct]`. Open a Reel from a conversation and reproduce the issue. `trace` logs numbers, booleans, and fixed event names locally. It excludes URLs, message IDs, accounts, text, and DOM nodes. Swiper does not send logs to a server.
 
 | Field or event | Meaning |
@@ -104,6 +114,8 @@ Open **DevTools → Console**, enable **Verbose**, and filter for `[Swiper:Direc
 | `known`, `mounted`, `index` | Known cards, cards found in the last scan, and current index. Loading older rows can increase the index |
 | `pinned`, `viewer` | Whether Swiper detected repeated scroll resets and whether it has a viewer reference |
 | `page` | The mounted window or known cards changed. Check `known` to see whether new media arrived |
+| `reconciled`, `remount` | Replaced a stale segment or searched for the missing intermediate window in the active chat |
+| `dismissed`, `verified`, `gap`, `missing` | Returned to chat, verified a neighbor, failed verification, or found no candidate |
 | `handoff-ready`, `handoff-empty` | Preparation before the last card found an older item or finished without one |
 | `found`, `stalled`, `deadline`, `cancelled` | Search outcome. `ms` gives the elapsed time |
 | `edge-miss`, `edge-retry` | First unsuccessful attempt or a retry in the covered chat |
@@ -117,5 +129,7 @@ A typical trace shows `swipe → stalled → edge-miss → unchanged`, followed 
 `worker.js` serializes commands through a Promise chain. It queries tabs in regular windows and injects `player.js` into accessible frames on demand. The script finds videos even in open shadow roots, reports dimensions and playback state, and reconstructs the frame path. The worker stores the queue in `chrome.storage.session`, enters full screen, activates the tab, and sends commands along the frame chain. `expand` enlarges existing elements using popovers and temporary CSS rules. On exit, the worker restores window states and clears the session.
 
 ## Reproducing the tests
+
+`node tests/continuity.cjs` uses synthetic data to test buttons with a Clip icon and profile link, delayed image URLs, insertions between known messages, and a missing intermediate window on the return trip. A manual Chrome test in a real conversation covered the first eight items and back, then the first 22 items. It did not check every format or intermediate message.
 
 Install the dependencies in the [README](README.md) and run `node tests/retry.cjs` from the repository root. The test intercepts requests in a temporary Chromium profile. It checks navigation to the fifth and ninth Reels with normal and reversed lists and a placeholder lasting 2.05 seconds. It also simulates closed-dialog recovery, a persistent loading indicator, and the cooldown. It verifies that logs exclude fixture data. The live DOM may differ from the simulation.
