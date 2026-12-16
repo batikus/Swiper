@@ -19,6 +19,7 @@ const ext = path.resolve("extension");
       if (url.pathname.endsWith(".webm")) return route.fulfill({contentType:"video/webm",path:path.join(__dirname,"clip.webm")});
       if (url.pathname.endsWith(".svg")) return route.fulfill({contentType:"image/svg+xml",
         body:'<svg xmlns="http://www.w3.org/2000/svg" width="360" height="360"><rect width="360" height="360" fill="#325568"/><text x="90" y="180" fill="white" font-size="32">'+url.pathname.slice(1,-4)+'</text></svg>'});
+      if (/\/(reels?|p)\//.test(url.pathname)) return route.fulfill({contentType:"text/html",body:"Preview"});
       if (!url.pathname.startsWith("/direct/")) return route.abort();
       return route.fulfill({contentType:"text/html", body:`<!doctype html>
         <style>
@@ -161,8 +162,7 @@ const ext = path.resolve("extension");
     await page.keyboard.press("ArrowUp");
     await page.waitForSelector("[data-swiper][data-searching]");
     await page.waitForTimeout(200);
-    const vp=page.viewportSize();
-    await page.mouse.click(vp.width/2,vp.height-42);
+    await page.keyboard.press("Escape");
     await page.waitForSelector("[data-swiper]:not([aria-busy])",{timeout:700});
     await check("same2");
     await page.keyboard.press("ArrowDown");

@@ -71,8 +71,8 @@ const ext=path.resolve("extension");
     await page.keyboard.press("ArrowDown");
     await page.waitForSelector(host+"[data-searching]");
     await page.waitForTimeout(220);
-    await page.screenshot({path:".test-output/cancel.png"});
-    await page.mouse.click(400,458);
+    await page.screenshot({path:".test-output/loading.png"});
+    await page.keyboard.press("Escape");
     await page.waitForSelector(host+":not([aria-busy])",{timeout:650});
     assert(await original.evaluate(v=>v.isConnected && !v.paused));
     assert.equal(await page.evaluate(()=>document.querySelector('[role=log]').scrollTop),0);
@@ -96,6 +96,7 @@ const ext=path.resolve("extension");
     await cdp.send("Page.startScreencast",{format:"png",everyNthFrame:1});
     await page.keyboard.press("ArrowUp");
     await page.waitForSelector('[data-id="A"]');
+    await page.waitForSelector('[aria-label="Loading"]:popover-open');
     const detectSlide = direction => page.waitForFunction(dir=>{
       const frames = document.querySelector("video")?.getAnimations()
         .flatMap(a=>a.effect.getKeyframes()) || [];

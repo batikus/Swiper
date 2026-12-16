@@ -11,6 +11,7 @@
   const exclude = 'nav,header,aside,[role="navigation"],[role="banner"],[contenteditable="true"]';
   const button = 'button,[role="button"],[role="link"],a[href]';
   const messageRow = '[aria-roledescription="message" i],[aria-roledescription="messaggio" i],[data-message-id],[data-item-id]';
+  const INITIAL = 20, REFILL = 10;
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => el?.isConnected && el.getClientRects().length &&
     el.checkVisibility({checkVisibilityCSS:true});
@@ -21,16 +22,21 @@
 
   function scopeFor(node) {
     const main = node.closest('main,[role="main"]') || document.body;
-    let group;
+    let group, candidate;
     for (let p = node.parentElement; p; p = p.parentElement) {
       if (p.matches(region)) group = p;
-      if (p.clientHeight > 120 && /auto|scroll/.test(getComputedStyle(p).overflowY) &&
-          (p.scrollHeight > p.clientHeight || group)) {
-        return { list: group || p, scroll: p };
+      if (p.clientHeight > 120 && /auto|scroll|hidden/.test(getComputedStyle(p).overflowY)) {
+        if (p.scrollHeight > p.clientHeight + 2 && !p.matches(messageRow)) {
+          // A nested list may contain only one batch of messages. Its
+          // scrollable parent also contains the batches prepended later.
+          const scope = { list:p, scroll:p };
+          if (p.querySelectorAll(messageRow).length > 1 || p.matches(region)) return scope;
+          if (!candidate || candidate.scroll.scrollHeight <= candidate.scroll.clientHeight) candidate = scope;
+        } else if (p.matches(region) && !candidate) candidate = { list:p, scroll:p };
       }
       if (p === main) break;
     }
-    return { list: group || main, scroll: document.scrollingElement };
+    return candidate || { list: group || main, scroll: document.scrollingElement };
   }
 
   function identify(element, list) {
@@ -41,7 +47,8 @@
     const action = link || element.closest(button) || element;
     if (!list.contains(action) || action === list || action.matches('[aria-disabled="true"],[disabled]')) return;
     const box = element.getBoundingClientRect();
-    const label = [element.alt, element.getAttribute("aria-label"), action.getAttribute("aria-label")].join(" ");
+    const label = [element.alt, link?.querySelector("img")?.alt,
+      element.getAttribute("aria-label"), action.getAttribute("aria-label")].join(" ");
     if (/profile picture|foto (?:del|di) profilo|avatar|sticker|adesivo|emoji|view once|una sola volta|riproduci di nuovo|replay photo|disappearing/i.test(label)) return;
     if (!link && (Math.min(box.width,box.height) < 60 || Math.max(box.width,box.height) < 92)) return;
     const row = element.closest(messageRow);
@@ -59,7 +66,12 @@
     const src = element.currentSrc || element.src || element.poster || thumb?.currentSrc || thumb?.src;
     const key = (link && code(link.pathname)) || id || (src && new URL(src, location.href).pathname) ||
       element.style.backgroundImage || (card && (element.textContent.trim() || label.trim()));
-    return { element, action, key: key && id + "|" + key, top:box.top, left:box.left };
+    const video = element.matches("video") || action.querySelector("video") ||
+      /reel|video/i.test(label) || /\/reels?\//.test(link?.pathname || "");
+    // Unknown shared posts may be Reels. Explicit photos never consume the
+    // requested video budget, but keep their position in the conversation.
+    const isVideo = !!video || (!!(link || card) && !/photo|foto|immagine|collage/i.test(label));
+    return { element, action, key: key && id + "|" + key, top:box.top, left:box.left, isVideo };
   }
 
   function collect(list) {
@@ -119,7 +131,9 @@
     if (!s || session !== s) return;
     session = null;
     clearInterval(s.monitor);
-    clearTimeout(s.notice);
+    clearTimeout(s.fillTimer);
+    s.loader?.remove();
+    for (const asset of s.assets?.values() || []) asset.release();
     s.releaseView?.();
     s.events.abort();
     s.host?.remove();
@@ -150,6 +164,14 @@
     } else {
       if (matches[first] === known[0]) known.unshift(...batch.slice(0, first));
       if (matches[last] === known.at(-1)) known.push(...batch.slice(last + 1));
+      // Fill gaps left by thumbnails that were absent on the first scan.
+      for (let i=first+1; i<last; i++) {
+        if (matches[i]) continue;
+        const start=i;
+        while (!matches[i]) i++;
+        const left=known.indexOf(matches[start-1]), right=known.indexOf(matches[i]);
+        if (right===left+1) known.splice(right,0,...batch.slice(start,i));
+      }
     }
   }
 
@@ -172,99 +194,182 @@
     return s.items[s.items.indexOf(s.current) + direction];
   }
 
-  function showCount(s, notice) {
-    clearTimeout(s.notice);
-    s.count.textContent = notice || (s.items.indexOf(s.current)+1) + " / " + s.items.length;
-    if (notice) s.notice = setTimeout(() => showCount(s), 1500);
-  }
-
   function atLatest(scroll) {
     const reverse = getComputedStyle(scroll).flexDirection === "column-reverse";
     return reverse ? scroll.scrollTop >= -2 : scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 2;
   }
 
-  // Search behind the open Reel. Keep the current player running, and do
-  // not create a view transition until there is another item to open.
+  // Ask the browser to warm only resources already linked by the conversation.
+  // Never open a hidden viewer or play a message to discover its media URL.
+  function warm(s, item) {
+    if (s.assets.has(item)) return;
+    const video = item.element.matches("video") ? item.element : item.action.querySelector("video");
+    const image = item.element.matches("img") ? item.element : item.action.querySelector("img");
+    const link = item.action.closest("a[href]");
+    const url = video?.currentSrc || video?.src || video?.querySelector("source[src]")?.src;
+    const poster = video?.poster || image?.currentSrc || image?.src;
+    if (!url && !poster && !link) return;
+    let preview, request;
+    if (poster) {
+      preview = new Image();
+      preview.decoding = "async";
+      preview.src = poster;
+    }
+    const resource = /^https?:/.test(url || "") ? url :
+      link?.origin === location.origin && code(link.pathname) ? link.href : null;
+    if (resource) {
+      request = document.createElement("link");
+      request.rel = "prefetch";
+      request.href = resource;
+      document.head.append(request);
+    }
+    s.assets.set(item,{release() {
+      request?.remove();
+      preview = null;
+    }});
+  }
+
+  function olderVideos(s) {
+    return s.items.slice(0,s.items.indexOf(s.origin)).reverse().filter(v => v.isVideo);
+  }
+
+  function fillReady(s) {
+    const older = olderVideos(s);
+    const depth = s.items.indexOf(s.current);
+    const consumed = s.items.slice(depth,s.items.indexOf(s.origin)).filter(v=>v.isVideo).length;
+    while (consumed >= s.goal - REFILL) s.goal += REFILL;
+    const buffer = older.slice(Math.max(0,consumed-REFILL),s.goal);
+    for (const [item,asset] of s.assets) {
+      if (!buffer.includes(item)) {
+        asset.release();
+        s.assets.delete(item);
+      }
+    }
+    for (const item of buffer) warm(s,item);
+    return older.length >= s.goal;
+  }
+
+  function scheduleFill(s) {
+    clearTimeout(s.fillTimer);
+    const token = ++s.generation;
+    s.fillTimer = setTimeout(async () => {
+      const until = performance.now() + 45000;
+      const running = () => valid(s) && !s.busy && token === s.generation &&
+        visible(s.panel) && s.list.isConnected && visible(s.scroll) && performance.now() < until;
+      if (!running()) return;
+      const anchor = s.current.element;
+      const top = anchor.getBoundingClientRect().top;
+      try {
+        if (fillReady(s) || performance.now() < s.retryAfter) return;
+        await scanHistory(s,-1,running,true);
+        if (running() && !fillReady(s)) s.retryAfter = performance.now()+8000;
+        // Bring the original card back into a virtualized conversation
+        // without opening it. A user swipe takes priority at every await.
+        if (running() && !usable(s,s.current)) await scanHistory(s,0,running,false);
+      } catch {
+        // A foreground swipe always rechecks the live conversation.
+        s.retryAfter = performance.now()+3000;
+      } finally {
+        if (running() && usable(s,s.current)) {
+          const offset = s.current.element.getBoundingClientRect().top - top;
+          if (Math.abs(offset)>1) s.scroll.scrollBy({top:offset,behavior:"instant"});
+        }
+      }
+    },180);
+  }
+
+  function refreshHistory(s, direction) {
+    const batch = collect(s.list).filter(v => !s.panel?.contains(v.element));
+    merge(s,batch,direction);
+    const mounted = new Set(batch.map(v=>v.action));
+    const first = s.items.findIndex(item=>mounted.has(item.action));
+    const last = s.items.findLastIndex(item=>mounted.has(item.action));
+    if (first >= 0) s.range = {first:s.items[first],last:s.items[last]};
+  }
+
   async function seek(s, direction) {
     const scroll = s.scroll;
     const start = scroll.scrollTop;
     const anchor = s.current.element;
     const top = anchor.getBoundingClientRect().top;
-    const deadline = performance.now() + (direction > 0 ? 4000 : 25000);
+    const deadline = performance.now() + (direction > 0 ? 5000 : 25000);
     const search = s.search = { cancelled:false };
     const running = () => valid(s) && !search.cancelled && performance.now() < deadline &&
       (s.panel ? visible(s.panel) : thread() === s.thread);
     try {
-      const target = await findAdjacent(s, direction, running);
+      s.host.setAttribute("data-searching", "");
+      const target = await scanHistory(s,direction,running,false);
       if (running() && target) return target;
       if (valid(s) && scroll.isConnected) {
         const offset = anchor.isConnected ? anchor.getBoundingClientRect().top - top : start - scroll.scrollTop;
         if (Math.abs(offset)>1) scroll.scrollBy({top:offset, behavior:"instant"});
       }
-      if (s.panel && !search.cancelled) {
-        showCount(s, performance.now() >= deadline ? "Search stopped" :
-          direction > 0 ? "End of chat" : "No more items loaded");
-      }
     } finally {
+      s.cancelled = search.cancelled;
       s.search = null;
-      s.cancel.hidden = true;
       s.host.removeAttribute("data-searching");
     }
   }
 
-  async function findAdjacent(s, direction, running) {
-    let advanced = false;
-    const refresh = () => {
-      const batch = collect(s.list).filter(item => !s.panel?.contains(item.element));
-      merge(s, batch, advanced ? direction : 0);
-      return adjacent(s,direction);
-    };
+  // Background filling and foreground navigation never drive the same list
+  // concurrently. A virtualized target may be newer than the mounted rows
+  // even when the requested direction is "previous".
+  async function scanHistory(s, direction, running, filling) {
+    let moved = 0, retries = 0;
     while (running()) {
       if (!reconnect(s)) break;
-      const target = refresh();
-      if (usable(s, target)) return target;
+      refreshHistory(s,moved);
+      const target = adjacent(s,direction);
+      if (filling ? fillReady(s) : usable(s,target)) return target;
+      let travel = direction;
+      if (!filling && target && s.range) {
+        const index = s.items.indexOf(target);
+        if (index < s.items.indexOf(s.range.first)) travel = -1;
+        if (index > s.items.indexOf(s.range.last)) travel = 1;
+      }
       const scroller = s.scroll;
-      // The newest edge has no older-history loader. In particular, never
-      // nudge this edge back and forth while a persistent spinner is present.
-      if (direction > 0 && !advanced && !target && atLatest(scroller)) break;
-      s.cancel.hidden = false;
-      s.host.setAttribute("data-searching", "");
-      const start = scroller.scrollTop, height = scroller.scrollHeight;
-      const edge = direction < 0 ? s.list.firstElementChild : s.list.lastElementChild;
-      const delta = Math.max(180, Math.floor(scroller.clientHeight * .8));
-      scroller.scrollBy({top:direction * delta, behavior:"instant"});
-      advanced = true;
-      if (Math.abs(scroller.scrollTop - start) > 1) {
-        await delay(125);
+      if (!travel) break;
+      if (travel > 0 && !moved && !target && atLatest(scroller)) break;
+      const top = scroller.scrollTop, height = scroller.scrollHeight;
+      const edge = travel < 0 ? s.list.firstElementChild : s.list.lastElementChild;
+      const delta = Math.max(160, Math.floor(scroller.clientHeight * .85));
+      scroller.scrollBy({top:travel * delta, behavior:"instant"});
+      moved = travel;
+      if (Math.abs(scroller.scrollTop - top) > 1) {
+        retries = 0;
+        await delay(110);
         continue;
       }
-      if (direction > 0) {
-        // A virtualized list may still be mounting the newest rows.
-        const moved = () => height !== scroller.scrollHeight || !scroller.isConnected ||
-          Math.abs(scroller.scrollTop - start) > 2 || (edge && !edge.isConnected);
-        await waitFor(s, () => !running() || moved(), 420);
+
+      // Re-enter the loading zone. Some lists start at the edge, others keep
+      // scrollHeight unchanged when a page replaces a page of text.
+      if (travel < 0) {
+        const nudge = Math.min(delta, retries ? 360 : 100, Math.max(0, (height - scroller.clientHeight) / 2));
+        scroller.scrollBy({top:nudge,behavior:"instant"});
+        await delay(85);
         if (!running()) return;
-        if (moved()) continue;
-        const next = refresh();
-        return usable(s,next) ? next : undefined;
+        // A virtual list may already have replaced this page while we
+        // waited. Scan it before another scroll can skip the new rows.
+        if ((edge && !edge.isConnected) || scroller.scrollHeight !== height) continue;
+        scroller.scrollBy({top:-nudge,behavior:"instant"});
+        scroller.dispatchEvent(new Event("scroll"));
       }
-      // Some loaders need a new intersection if the first message was
-      // already on screen before the viewer opened.
-      scroller.scrollBy({top:-direction * 54, behavior:"instant"});
-      await delay(70);
-      if (!running()) return;
-      scroller.scrollBy({top:direction * 54, behavior:"instant"});
-      const progress = () => {
+      const prior = s.items.length;
+      const changed = () => {
         if (!running() || !scroller.isConnected || scroller.scrollHeight !== height ||
-          Math.abs(scroller.scrollTop - start) > 2 || (edge && !edge.isConnected)) return true;
-        return usable(s, refresh());
+            Math.abs(scroller.scrollTop-top)>2 || (edge && !edge.isConnected)) return true;
+        refreshHistory(s,travel);
+        return s.items.length !== prior || (!filling && usable(s,adjacent(s,direction)));
       };
-      let changed = await waitFor(s, progress, 3800);
-      if (!changed && running() && [...scroller.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible)) {
-        changed = await waitFor(s, progress, 12000);
+      const wait = travel > 0 ? 520 : retries ? 3200 : 2100;
+      let progress = await waitFor(s,changed,wait);
+      if (!progress && travel < 0 && running() && [...scroller.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible)) {
+        progress = await waitFor(s,changed,7000);
       }
-      if (!changed || !running()) break;
-      await delay(120);
+      if (!running()) return;
+      if (progress) retries = 0;
+      else if (travel > 0 || ++retries >= 2) break;
+      await delay(100);
     }
   }
 
@@ -386,11 +491,13 @@
         :root { view-transition-name:root!important }
         :root * { view-transition-name:none!important }
         ::view-transition { pointer-events:none }
-        ::view-transition-group(root),::view-transition-new(root) { animation:none; mix-blend-mode:normal }
+        ::view-transition-group(root),::view-transition-new(root),
+        ::view-transition-group(swiper-loader),::view-transition-new(swiper-loader) { animation:none; mix-blend-mode:normal }
+        ::view-transition-group(swiper-loader) { z-index:10 }
+        ::view-transition-old(swiper-loader) { display:none }
         ::view-transition-old(root) { z-index:2; mix-blend-mode:normal;
-          animation:swiperCrossfade 90ms ease-out both paused, swiperProgress 150ms 1s forwards }
+          animation:swiperCrossfade 90ms ease-out both paused }
         @keyframes swiperCrossfade { from{opacity:1} to{opacity:0} }
-        @keyframes swiperProgress { from{clip-path:inset(0)} to{clip-path:inset(0 0 60px)} }
       `);
       document.adoptedStyleSheets = [...document.adoptedStyleSheets,sheet];
       transition = document.startViewTransition(() => {});
@@ -428,24 +535,34 @@
     if (!visible(s.panel)) s.panel = viewer(s) || null;
     s.host.setAttribute("aria-label", "Swiper · " + info);
     s.cover.hidden = Boolean(s.panel);
-    s.count.textContent = info;
-    s.status.textContent = info + ". Try the arrows again or press Esc to return to the chat.";
+    s.status.textContent = info;
+    clearTimeout(s.notice);
+    s.notice = setTimeout(()=>{s.status.textContent="";},2400);
+    if (!s.panel) closeSession(s);
   }
 
   async function step(s, direction) {
     if (s.busy || !valid(s) || document.fullscreenElement) return;
     s.busy = true;
+    s.cancelled = false;
+    ++s.generation;
+    clearTimeout(s.fillTimer);
     s.host.setAttribute("aria-busy","true");
     s.host.removeAttribute("aria-label");
-    showCount(s);
+    s.status.textContent = "";
     let reveal, changed = false;
     try {
+      document.documentElement.append(s.loader);
+      s.loader.showPopover();
       let target = adjacent(s,direction);
       if (s.panel && s.list.isConnected && visible(s.scroll)) {
         if (!usable(s,target)) target = await seek(s,direction);
-        if (!target || !valid(s) || !visible(s.panel)) return;
+        if (s.cancelled || !valid(s) || !visible(s.panel)) return;
+        // Instagram sometimes suspends pagination while a modal is open.
+        // Retry older history with the chat unlocked behind the transition.
+          if (!target && (direction > 0 || !usable(s,s.current))) return;
       } else if (s.panel && !target && direction > 0) {
-        return showCount(s,"End of chat");
+        return;
       }
       reveal = await holdView(s);
       if (!valid(s)) return closeSession(s);
@@ -460,10 +577,10 @@
       if (target && await openItem(s,target)) {
         changed = true;
         s.cover.hidden = true;
-        showCount(s);
       } else {
         await openItem(s,s.current);
-        reportProblem(s, target ? "Could not open this item" : "No more items loaded");
+        if (s.cancelled && s.panel) s.cover.hidden = true;
+        else reportProblem(s, target ? "Could not open this item" : "No more items loaded");
       }
     } catch {
       reportProblem(s, "Could not switch items");
@@ -472,8 +589,10 @@
       catch { /* A replaced player can cancel its animation mid-slide. */ }
       finally {
         s.releaseView?.();
+        s.loader.remove();
         s.host.removeAttribute("aria-busy");
         s.busy = false;
+        if (valid(s) && !s.cancelled) scheduleFill(s);
       }
     }
   }
@@ -509,57 +628,45 @@
     const root = host.attachShadow({mode:"closed"});
     root.innerHTML = `<style>
       *{box-sizing:border-box;font:600 14px/1.35 system-ui,sans-serif;color:white}
-      nav{position:absolute;inset:50% 16px auto auto;transform:translateY(-50%);display:grid;gap:8px;justify-items:end}
-      button,span{background:#121920ed;border:1px solid #ffffff36;box-shadow:0 3px 14px #0004;border-radius:26px}
+      nav{position:absolute;inset:50% 16px auto auto;transform:translateY(-50%);display:grid;gap:52px;justify-items:end}
+      button,output{background:#121920ed;border:1px solid #ffffff36;box-shadow:0 3px 14px #0004;border-radius:26px}
       button{cursor:pointer;pointer-events:auto;display:grid;place-items:center;width:44px;height:44px}
       button:hover,button:focus-visible{color:#0a1b22;background:#50efc3}
-      span{padding:7px 12px;font-size:12px}
-      b{color:#50efc3;font-size:12px;margin-right:6px}
       svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
       section{position:absolute;inset:0;background:#101014;pointer-events:auto}
       section[hidden]{display:none}
       canvas{position:absolute;pointer-events:none}
       .stage{position:absolute;overflow:hidden;pointer-events:none}
-      footer{position:absolute;bottom:0;width:100%;height:60px;background:#101014ed;display:flex;align-items:center;justify-content:center;gap:14px;animation:appear .15s .4s backwards}
-      @keyframes appear{from{opacity:0}to{opacity:1}}
-      section button,.cancel{width:auto;height:36px;padding:0 18px;font-size:13px}
-      .cancel{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);background:#50efc3;color:#0c1c23}
-      .cancel[hidden]{display:none}
-      .cancel:hover{background:#a0ffe1}
-      section:not([hidden])~.cancel{bottom:12px}
-      section:has(~.cancel:not([hidden])) footer>*{visibility:hidden}
-      output{display:block;color:#becad3}
+      output{position:absolute;right:75px;top:50%;transform:translateY(-50%);padding:8px 14px}
+      output:empty{display:none}
       @media(max-width:600px){nav{right:6px}button{width:38px;height:38px}}
     </style>
-    <section hidden><canvas></canvas><footer><output role="status"></output><button>Back to chat</button></footer></section>
+    <section hidden><canvas></canvas></section>
     <div class="stage" hidden></div>
-    <button class="cancel" hidden title="Cancel search (Esc)">Cancel</button>
-    <nav aria-label="Swiper in chat">
+    <output role="status"></output>
+    <nav aria-label="Shared media">
       <button title="Previous (↑)" aria-label="Previous item"><svg viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button>
-      <span><b>Swiper</b><small aria-live="polite"></small></span>
       <button title="Next (↓)" aria-label="Next item"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
     </nav>`;
     s.cover = root.querySelector("section");
     s.stage = root.querySelector(".stage");
     s.preview = root.querySelector("canvas");
     s.status = root.querySelector("output");
-    s.count = root.querySelector("small");
-    showCount(s);
+    // Keep the spinner on its own live layer, above the outgoing snapshot.
+    const loader = s.loader = document.createElement("div");
+    loader.popover = "manual";
+    loader.setAttribute("role","status");
+    loader.setAttribute("aria-label","Loading");
+    loader.style.cssText = "all:initial!important;position:fixed!important;inset:50% 19px auto auto!important;transform:translateY(-50%)!important;width:38px!important;height:38px!important;pointer-events:none!important;view-transition-name:swiper-loader!important;";
+    loader.attachShadow({mode:"closed"}).innerHTML = `<style>
+      div{display:grid;place-items:center;background:#10171ee6;width:38px;height:38px;border-radius:50%}
+      i{width:18px;height:18px;border:3px solid #50efc340;border-top-color:#50efc3;
+        border-right-color:#50efc3;border-radius:50%;animation:spin .72s linear infinite}
+      @keyframes spin{to{transform:rotate(360deg)}}
+      @media(prefers-reduced-motion:reduce){i{animation:none}}
+    </style><div><i></i></div>`;
     const stop = () => closeSession(s);
-    const cancel = () => {
-      if (!s.search) return;
-      s.search.cancelled = true;
-      s.cancel.hidden = true;
-      showCount(s);
-    };
-    s.cancel = root.querySelector(".cancel");
-    s.cancel.onclick = event => {
-      event.preventDefault();
-      event.stopPropagation();
-      cancel();
-    };
     globalThis.__swiperStopDirect = stop;
-    root.querySelector("section button").onclick = stop;
     root.querySelectorAll("nav button").forEach((btn,i) => {
       btn.onclick = e => { e.stopPropagation(); if (e.isTrusted) step(s,i ? 1 : -1); };
     });
@@ -572,7 +679,8 @@
       if (e.isTrusted && e.key === "Escape" && s.search) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        return cancel();
+        s.search.cancelled = true;
+        return;
       }
       if (!active() || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || editable(e)) return;
       if (e.key === "Escape") {
@@ -639,10 +747,12 @@
 
   async function begin(context) {
     closeSession(session);
-    const s = session = { ...context, events:new AbortController() };
+    const s = session = { ...context, events:new AbortController(), assets:new Map(),
+      origin:context.current, goal:INITIAL, generation:0, retryAfter:0 };
     s.panel = await waitFor(s, () => viewer(s), 6500);
     if (!s.panel || !valid(s)) return closeSession(s);
     attach(s);
+    scheduleFill(s);
   }
 
   window.addEventListener("click", event => {
