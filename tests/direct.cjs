@@ -82,7 +82,7 @@ const ext = path.resolve("extension");
     });
     async function check(id) {
       await page.waitForSelector('[role=dialog][data-current="'+id+'"]');
-      await page.waitForSelector('[data-swiper="direct"]');
+      await page.waitForSelector('[data-swiper="direct"]:not([aria-busy])');
       await page.waitForTimeout(140);
       assert.equal(await page.locator("[role=dialog]").count(),1);
       console.log("Direct",id,await page.locator("#chat").getAttribute("data-page"));

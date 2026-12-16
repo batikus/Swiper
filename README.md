@@ -1,4 +1,4 @@
-# Swiper 1.0.3 for Chrome
+# Swiper 1.0.4 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
@@ -39,6 +39,8 @@ The scan looks for visible HTML videos in regular windows and may include previe
 3. At the oldest loaded photo or Reel, press **↑** again. Swiper scrolls up to request older messages, crossing text-only sections until it finds media or the site stops loading. The counter updates as more items appear.
 4. During a search, press **Esc** or **Back to chat**. If loading is slow, try the arrow again. Closing the viewer or changing conversations ends the session.
 
+Swiper holds the previous frame until the next item is ready, then fades it out. With reduced motion enabled, the switch is immediate. If no video frame appears within about four seconds, Swiper reveals Instagram’s controls so you can start playback. Temporary frames stay in memory only during the switch.
+
 If navigation stalls, check the message next to **Swiper**. “Could not return to the chat” means Instagram did not restore the conversation. “Could not open this item” means the preview did not open the viewer. Try pressing the arrow again in either case.
 
 Swiper uses Instagram’s own controls to switch items. A search may change the scroll position in the open conversation. Instagram’s usual view tracking applies. Detection depends on the web interface and the messages Instagram exposes. Some previews, disappearing media, and links that open in separate tabs may be unavailable.
@@ -51,4 +53,4 @@ Direct keeps media references in tab memory during navigation. Swiper does not e
 
 ## Development tests
 
-With Node.js and Playwright installed, run `npx playwright install chromium --no-shell` to install the full browser. From the project root, run `node tests/smoke.cjs`, `node tests/direct.cjs`. Tests use temporary profiles. Direct tests intercept requests and simulate chats without a real Instagram account.
+With Node.js and Playwright installed, run `npx playwright install chromium --no-shell` to install the full browser. From the project root, run `node tests/smoke.cjs`, `node tests/direct.cjs`, `node tests/transition.cjs`. Install `pngjs` for tests that inspect frames during transitions. Tests use temporary profiles. Direct tests intercept requests and simulate chats without a real Instagram account.

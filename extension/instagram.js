@@ -119,6 +119,7 @@
     if (!s || session !== s) return;
     session = null;
     clearInterval(s.monitor);
+    s.releaseView?.();
     s.events.abort();
     s.host?.remove();
     delete globalThis.__swiperStopDirect;
@@ -230,8 +231,12 @@
 
   async function openItem(s, item) {
     if (!valid(s) || thread() !== s.thread || !usable(s,item)) return;
-    item.element.scrollIntoView({block:"nearest",behavior:"instant"});
-    await delay(60);
+    const box = item.element.getBoundingClientRect();
+    const bounds = s.scroll.getBoundingClientRect();
+    if (box.top < Math.max(0,bounds.top) || box.bottom > Math.min(innerHeight,bounds.bottom)) {
+      item.element.scrollIntoView({block:"nearest",behavior:"instant"});
+      await delay(60);
+    }
     if (!valid(s) || thread() !== s.thread || !usable(s,item)) return;
     s.historyIndex = navigation.currentEntry?.index;
     s.url = location.href;
@@ -245,8 +250,90 @@
     if (panel) {
       s.current = item;
       s.panel = panel;
+      await waitForMedia(s);
       return true;
     }
+  }
+
+  function mainMedia(panel) {
+    if (!panel) return;
+    const candidates = panel.matches("video,img") ? [panel] : panel.querySelectorAll("video,img");
+    let best, area = 0;
+    for (const el of candidates) {
+      if (!visible(el) || el.closest('header,a[href*="/c/"]')) continue;
+      const box = el.getBoundingClientRect();
+      const w = Math.min(innerWidth, box.right) - Math.max(0, box.left);
+      const h = Math.min(innerHeight, box.bottom) - Math.max(0, box.top);
+      if (w >= 100 && h >= 90 && w*h > area) { best = el; area = w*h; }
+    }
+    return best;
+  }
+
+  async function waitForMedia(s) {
+    // The dialog shell, avatars and poster often appear before the player.
+    // Release on error or timeout too, so native retry/play stays accessible.
+    const media = await waitFor(s, () => {
+      if (!visible(s.panel)) s.panel = viewer(s) || s.panel;
+      const el = mainMedia(s.panel);
+      if (!el) return;
+      const ready = el.matches("video") ? el.readyState >= 2 && el.videoWidth : el.complete && el.naturalWidth;
+      if (ready || el.error) return el;
+    }, 4200);
+    if (!media || !valid(s)) return;
+    if (media.matches("img")) await Promise.race([media.decode().catch(() => {}), delay(180)]);
+    await Promise.race([new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))), delay(120)]);
+  }
+
+  // Keep the entire outgoing view (including the comments column) above the
+  // live page. Let Chrome continue layout, scrolling and video decoding below
+  // it, without blocking the browser's rendering loop in an async callback.
+  async function holdView(s) {
+    const media = mainMedia(s.panel);
+    const canvas = s.preview;
+    if (media && !media.mediaKeys) {
+      const rect = media.getBoundingClientRect();
+      const style = getComputedStyle(media);
+      const w = media.videoWidth || media.naturalWidth || 0;
+      const h = media.videoHeight || media.naturalHeight || 0;
+      const scale = Math.min(1, 1920 / Math.max(1,w,h));
+      canvas.width = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
+      Object.assign(canvas.style, {left:rect.left+"px", top:rect.top+"px", width:rect.width+"px",
+        height:rect.height+"px", objectFit:style.objectFit, objectPosition:style.objectPosition});
+      // Local fallback only. Never read or export canvas pixels.
+      try { canvas.getContext("2d").drawImage(media,0,0,canvas.width,canvas.height); } catch {}
+    }
+    let transition, sheet, fade;
+    s.releaseView = () => {
+      transition?.skipTransition();
+      if (sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter(item => item !== sheet);
+      canvas.width = canvas.height = 0;
+      s.releaseView = null;
+    };
+    if (!document.startViewTransition || !s.panel || document.hidden) return;
+    try {
+      sheet = new CSSStyleSheet();
+      sheet.replaceSync(`
+        :root { view-transition-name:root!important }
+        :root * { view-transition-name:none!important }
+        ::view-transition { pointer-events:none }
+        ::view-transition-group(root),::view-transition-new(root) { animation:none; mix-blend-mode:normal }
+        ::view-transition-old(root) { z-index:2; mix-blend-mode:normal;
+          animation:swiperCrossfade 110ms ease-out both paused, swiperProgress 150ms 1s forwards }
+        @keyframes swiperCrossfade { from{opacity:1} to{opacity:0} }
+        @keyframes swiperProgress { from{clip-path:inset(0)} to{clip-path:inset(0 0 60px)} }
+      `);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets,sheet];
+      transition = document.startViewTransition(() => {});
+      await transition.ready;
+      fade = document.getAnimations().find(a => a.animationName === "swiperCrossfade");
+    } catch { return; }
+    return async () => {
+      if (fade?.playState !== "paused" || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      fade.play();
+      await Promise.race([fade.finished.catch(() => {}), delay(180)]);
+    };
   }
 
   function reportProblem(s, info) {
@@ -261,10 +348,14 @@
   async function step(s, direction) {
     if (s.busy || !valid(s) || document.fullscreenElement) return;
     s.busy = true;
+    s.host.setAttribute("aria-busy","true");
     s.host.removeAttribute("aria-label");
-    s.cover.hidden = false;
-    s.status.textContent = direction < 0 ? "Searching older messages…" : "Searching newer messages…";
+    let reveal;
     try {
+      reveal = await holdView(s);
+      if (!valid(s)) return closeSession(s);
+      s.cover.hidden = false;
+      s.status.textContent = direction < 0 ? "Searching older messages…" : "Searching newer messages…";
       if (s.panel && !await dismiss(s)) {
         return reportProblem(s, "Could not return to the chat");
       }
@@ -280,7 +371,14 @@
       }
     } catch {
       reportProblem(s, "Could not switch items");
-    } finally { s.busy = false; }
+    } finally {
+      try { if (valid(s) && reveal) await reveal(); }
+      finally {
+        s.releaseView?.();
+        s.host.removeAttribute("aria-busy");
+        s.busy = false;
+      }
+    }
   }
 
   // Instagram can put the list, header and reply field in separate wrappers.
@@ -321,21 +419,23 @@
       span{padding:7px 12px;font-size:12px}
       b{color:#50efc3;font-size:12px;margin-right:6px}
       svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-      section{position:absolute;inset:0;background:#0d1218;pointer-events:auto;text-align:center;padding:0 22vw;display:flex;flex-direction:column;justify-content:center}
+      section{position:absolute;inset:0;background:#101014;pointer-events:auto}
       section[hidden]{display:none}
-      section>*{animation:appear .15s .25s backwards}
+      canvas{position:absolute;pointer-events:none}
+      footer{position:absolute;bottom:0;width:100%;height:60px;background:#101014ed;display:flex;align-items:center;justify-content:center;gap:14px;animation:appear .15s .4s backwards}
       @keyframes appear{from{opacity:0}to{opacity:1}}
-      section button{margin:20px auto;width:auto;height:36px;padding:0 18px;font-size:13px}
+      section button{width:auto;height:36px;padding:0 18px;font-size:13px}
       output{display:block;color:#becad3}
       @media(max-width:600px){nav{right:6px}button{width:38px;height:38px}}
     </style>
-    <section hidden><output role="status"></output><button>Back to chat</button></section>
+    <section hidden><canvas></canvas><footer><output role="status"></output><button>Back to chat</button></footer></section>
     <nav aria-label="Swiper in chat">
       <button title="Previous (↑)" aria-label="Previous item"><svg viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button>
       <span><b>Swiper</b><small aria-live="polite"></small></span>
       <button title="Next (↓)" aria-label="Next item"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
     </nav>`;
     s.cover = root.querySelector("section");
+    s.preview = root.querySelector("canvas");
     s.status = root.querySelector("output");
     s.count = root.querySelector("small");
     s.count.textContent = (s.items.indexOf(s.current)+1) + " / " + s.items.length;
