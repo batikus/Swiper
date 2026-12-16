@@ -10,6 +10,7 @@
   const region = '[role="log"],[role="grid"],[role="feed"],[role="list"]';
   const exclude = 'nav,header,aside,[role="navigation"],[role="banner"],[contenteditable="true"]';
   const button = 'button,[role="button"],[role="link"],a[href]';
+  const messageRow = '[aria-roledescription="message" i],[aria-roledescription="messaggio" i],[data-message-id],[data-item-id]';
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => el?.isConnected && el.getClientRects().length &&
     el.checkVisibility({checkVisibilityCSS:true});
@@ -43,19 +44,27 @@
     const label = [element.alt, element.getAttribute("aria-label"), action.getAttribute("aria-label")].join(" ");
     if (/profile picture|foto (?:del|di) profilo|avatar|sticker|adesivo|emoji|view once|una sola volta|riproduci di nuovo|replay photo|disappearing/i.test(label)) return;
     if (!link && (Math.min(box.width,box.height) < 60 || Math.max(box.width,box.height) < 92)) return;
-    if (!link && !element.matches("video,img") && !/reel|photo|foto|immagine|video/i.test(label) &&
+    const row = element.closest(messageRow);
+    // Shared posts often expose only a large author/caption button. Never
+    // treat the small message actions or a voice note as a media card.
+    const card = row && action === element && action.matches('button,[role="button"]') &&
+      box.width >= 120 && box.height >= 100 && row.querySelector('a[href]') &&
+      !row.querySelector('audio,[role="slider"]') && !action.closest('[aria-label="Message actions" i]') &&
+      !/reazion|reaction|rispondi|reply|opzioni|options|invia|send|inoltra|forward|elimina|delete/i.test(label);
+    if (!link && !card && !element.matches("video,img") && !/reel|photo|foto|immagine|video|collage/i.test(label) &&
         !(action.matches(button) && element.style.backgroundImage)) return;
     if (action.matches('button[type="submit"],[aria-pressed]') || action.closest("form")) return;
-    const row = element.closest("[data-message-id],[data-item-id]");
     const id = row?.dataset.messageId || row?.dataset.itemId || "";
-    const src = element.currentSrc || element.src || element.poster;
-    const key = (link && code(link.pathname)) || (src && new URL(src, location.href).pathname) || id || element.style.backgroundImage;
+    const thumb = card && element.querySelector("img,video");
+    const src = element.currentSrc || element.src || element.poster || thumb?.currentSrc || thumb?.src;
+    const key = (link && code(link.pathname)) || id || (src && new URL(src, location.href).pathname) ||
+      element.style.backgroundImage || (card && (element.textContent.trim() || label.trim()));
     return { element, action, key: key && id + "|" + key, top:box.top, left:box.left };
   }
 
   function collect(list) {
     const seen = new Map();
-    for (const el of list.querySelectorAll('img,video,a[href*="/reel/"],a[href*="/reels/"],a[href*="/p/"],[role="button"][aria-label],[role="img"],div[style*="background-image"]')) {
+    for (const el of list.querySelectorAll('img,video,a[href*="/reel/"],a[href*="/reels/"],a[href*="/p/"],[role="button"],button,[role="img"],div[style*="background-image"]')) {
       const item = identify(el, list);
       if (!item || seen.has(item.action)) continue;
       seen.set(item.action, item);
@@ -66,7 +75,7 @@
 
   function closer(root, ignore) {
     for (const el of root.querySelectorAll('[aria-label],[title]')) {
-      const name = el.getAttribute("aria-label") || el.getAttribute("title");
+      const name = el.getAttribute("aria-label") || el.getAttribute("title") || "";
       if (!/^(close|chiudi|dismiss|cerrar|fermer|schließen|fechar|chiudi finestra)$/i.test(name.trim())) continue;
       const btn = el.closest('button,[role="button"]');
       if (btn && !ignore?.has(btn) && visible(btn)) return btn;
@@ -92,7 +101,8 @@
   }
 
   function valid(s) {
-    return session === s && (thread() === s.thread || (!thread() && permalink.test(location.pathname)));
+    return session === s && (thread() === s.thread || (!thread() && permalink.test(location.pathname)) ||
+      (s.busy && /^\/direct\/(?:inbox\/?)?$/.test(location.pathname)));
   }
 
   async function waitFor(s, test, timeout = 3500) {
@@ -197,15 +207,25 @@
   }
 
   async function dismiss(s) {
+    const ready = () => thread() === s.thread && !visible(s.panel) && reconnect(s) && visible(s.scroll);
+    if (ready()) return true;
+    if (!visible(s.panel)) s.panel = viewer(s) || s.panel;
     const btn = closer(s.panel, s.existing) || closer(document, s.existing);
-    if (btn && !s.existing.has(btn)) btn.click();
-    else if (permalink.test(location.pathname) && navigation.currentEntry?.index === s.historyIndex + 1 &&
-        navigation.entries().some(e => e.index === s.historyIndex && e.url === s.url)) {
+    if (btn && typeof btn.click === "function") {
+      btn.click();
+      if (await waitFor(s, ready, 650)) return true;
+    }
+    if (!valid(s)) return false;
+    // A close icon may be inert. Go back only when the immediately preceding
+    // entry is this same conversation in this document.
+    if (visible(s.panel) && permalink.test(location.pathname) &&
+        navigation.currentEntry?.index === s.historyIndex + 1 &&
+        navigation.entries().some(e => e.sameDocument && e.index === s.historyIndex && e.url === s.url)) {
       history.back();
-    } else {
+    } else if (visible(s.panel)) {
       s.panel.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape",code:"Escape",bubbles:true}));
     }
-    return waitFor(s, () => thread() === s.thread && !visible(s.panel) && reconnect(s) && visible(s.scroll));
+    return waitFor(s, ready, 5500);
   }
 
   async function openItem(s, item) {
@@ -219,8 +239,9 @@
     // another document or a new tab.
     const prevent = e => { if (e.target.closest?.("a[href]")) e.preventDefault(); };
     window.addEventListener("click",prevent);
-    try { item.element.click(); } finally { window.removeEventListener("click",prevent); }
-    const panel = await waitFor(s, () => viewer(s));
+    const trigger = typeof item.action.click === "function" ? item.action : item.element;
+    try { trigger.click(); } finally { window.removeEventListener("click",prevent); }
+    const panel = await waitFor(s, () => viewer(s), 5500);
     if (panel) {
       s.current = item;
       s.panel = panel;
@@ -228,13 +249,25 @@
     }
   }
 
+  function reportProblem(s, info) {
+    if (!valid(s)) return closeSession(s);
+    if (!visible(s.panel)) s.panel = viewer(s) || null;
+    s.host.setAttribute("aria-label", "Swiper · " + info);
+    s.cover.hidden = Boolean(s.panel);
+    s.count.textContent = info;
+    s.status.textContent = info + ". Try the arrows again or press Esc to return to the chat.";
+  }
+
   async function step(s, direction) {
     if (s.busy || !valid(s) || document.fullscreenElement) return;
     s.busy = true;
+    s.host.removeAttribute("aria-label");
     s.cover.hidden = false;
     s.status.textContent = direction < 0 ? "Searching older messages…" : "Searching newer messages…";
     try {
-      if (s.panel && !await dismiss(s)) return closeSession(s);
+      if (s.panel && !await dismiss(s)) {
+        return reportProblem(s, "Could not return to the chat");
+      }
       s.panel = null;
       const target = await seek(s, direction);
       if (!valid(s)) return closeSession(s);
@@ -242,19 +275,11 @@
         s.cover.hidden = true;
         s.count.textContent = (s.items.indexOf(target)+1) + " / " + s.items.length;
       } else {
-        const restored = await openItem(s,s.current);
-        if (!valid(s)) return closeSession(s);
-        const info = target ? "Item unavailable" : "No more items loaded";
-        if (restored) {
-          s.cover.hidden = true;
-          s.count.textContent = info;
-        } else {
-          s.status.textContent = info + ". Try the arrows again or press Esc to return to the chat.";
-        }
+        await openItem(s,s.current);
+        reportProblem(s, target ? "Could not open this item" : "No more items loaded");
       }
     } catch {
-      // The site can replace the conversation or modal during a transition.
-      closeSession(s);
+      reportProblem(s, "Could not switch items");
     } finally { s.busy = false; }
   }
 
@@ -378,7 +403,14 @@
     });
     listen("pagehide", stop);
     s.monitor = setInterval(() => {
-      if (!valid(s) || (!s.busy && s.panel && !visible(s.panel))) stop();
+      if (!valid(s)) return stop();
+      if (!s.busy && s.panel && !visible(s.panel)) {
+        const replacement = viewer(s);
+        if (replacement) s.panel = replacement;
+        else if (thread() === s.thread) return stop();
+      }
+      if (!host.isConnected && document.documentElement) document.documentElement.append(host);
+      if (host.isConnected && !host.matches(":popover-open") && !document.fullscreenElement) host.showPopover();
     },250);
   }
 

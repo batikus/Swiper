@@ -218,6 +218,72 @@ const ext = path.resolve("extension");
     await check("First-1");
     await page.keyboard.press("ArrowDown");
     await check("Latest_2");
+
+    // A thumbnail can be a plain role=button inside an accessible message.
+    // Instagram can briefly show the inbox and rerender the thread on close.
+    await page.goto("https://www.instagram.com/direct/t/333/");
+    await page.evaluate(()=>{
+      chat.onscroll=null;
+      function render() {
+        chat.replaceChildren();
+        for(const id of ["older","recent"]) {
+          const row = document.createElement("div");
+          row.setAttribute("aria-roledescription","message");
+          row.innerHTML='<a href="/creator/">Creator</a><div role="button" style="width:220px;height:165px">'+
+            (id==="recent" ? '<img width="220" height="140" src="/recent.svg">' : "")+
+            '<span>Creator · '+id+'</span></div>';
+          const card = row.querySelector('[role=button]');
+          card.id = id;
+          card.onclick=()=>{
+            history.pushState({},"","/p/"+id+"/");
+            const modal = document.createElement("div");
+            modal.innerHTML='<div role="button"><svg aria-label="Chiudi"></svg></div>'+
+              '<div role="dialog" data-current="'+id+'"><article><div aria-label=""></div><video muted autoplay src="/demo.webm"></video></article></div>';
+            modal.firstElementChild.onclick=()=>{
+              modal.remove();
+              history.replaceState({},"","/direct/inbox/");
+              setTimeout(()=>{
+                history.replaceState({},"","/direct/t/333/");
+                render();
+              },360);
+            };
+            document.body.append(modal);
+          };
+          chat.append(row);
+        }
+      }
+      render();
+    });
+    await page.click("#recent img");
+    await check("recent");
+    await page.keyboard.press("ArrowUp");
+    await check("older");
+    await page.keyboard.press("ArrowDown");
+    await check("recent");
+    const screen = page.viewportSize();
+    await page.mouse.click(screen.width-38,screen.height/2-48);
+    await check("older");
+    // A site can remove the overlay host or replace its dialog while rendering.
+    await page.evaluate(()=>{
+      document.querySelector('[data-swiper="direct"]').remove();
+      const panel = document.querySelector('[role="dialog"]');
+      panel.replaceWith(panel.cloneNode(true));
+    });
+    await check("older");
+    await page.keyboard.press("ArrowDown");
+    await check("recent");
+    // If Instagram ignores the close, keep the current Reel and allow retry.
+    await page.evaluate(()=>{
+      const close = document.querySelector('[role=dialog]').previousElementSibling;
+      const closeNormally = close.onclick;
+      close.onclick = () => { close.onclick=closeNormally; };
+      history.replaceState({},"","/direct/t/333/");
+    });
+    await page.keyboard.press("ArrowUp");
+    await page.locator('[data-swiper="direct"][aria-label*="Could not return to the chat"]').waitFor({timeout:8500});
+    await check("recent");
+    await page.keyboard.press("ArrowUp");
+    await check("older");
     assert.deepEqual(errors,[]);
     console.log("OK");
   } catch(e) { console.log(errors); throw e; }
