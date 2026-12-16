@@ -1,9 +1,19 @@
 /* Keep Direct laid out for pagination, but hide its scrolling and resizing.
    The popover condition also releases the mask if the extension is unloaded. */
 html:has(> [data-swiper="direct"]:popover-open) [data-swiper-chat] {
-  opacity: 0 !important;
+  isolation: isolate !important;
   pointer-events: none !important;
-  transition: none !important;
+}
+
+/* Preserve the previews' computed opacity for lazy loading. Confine the
+   cover to the chat stacking context, below the native viewer. */
+html:has(> [data-swiper="direct"]:popover-open) [data-swiper-chat]::after {
+  content: "" !important;
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2147483647 !important;
+  background: #101014 !important;
+  pointer-events: none !important;
 }
 
 html:has(> [data-swiper="direct"]:popover-open),

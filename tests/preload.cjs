@@ -79,7 +79,8 @@ const ext=path.resolve("extension");
         add();
         chat.scrollTop=chat.scrollHeight;
         chat.onscroll=()=>{
-          if(chat.scrollTop>1 || waiting || cursor>=42)return;
+          if(chat.scrollTop>1 || waiting || cursor>=42 ||
+              !chat.checkVisibility({checkOpacity:true}))return;
           waiting=true; loads++;
           setTimeout(add,loads===1?650:150);
         };

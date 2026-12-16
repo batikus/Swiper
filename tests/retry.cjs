@@ -1,5 +1,5 @@
 // Instagram can allow loading behind the first dialog and suspend it later.
-// The short handoff is not always enough for the next page to arrive.
+// The initial batch ends at #4. Opening the player cancels any in-flight page.
 const {chromium}=require("playwright");
 const assert=require("node:assert/strict");
 const path=require("node:path");
@@ -28,7 +28,11 @@ const ext=path.resolve("extension");
       <main role="log"></main>
       <script>
         const chat=document.querySelector("main");
+        const mode=location.pathname.split("/")[3];
         window.opened=[];window.requests=0;
+        if(mode==="reverse") {
+          chat.style.cssText="display:flex;flex-direction:column-reverse";
+        }
         let total=0,pending=null;
         function add(limit){
           const height=chat.scrollHeight;
@@ -48,22 +52,40 @@ const ext=path.resolve("extension");
               dlg.lastChild.onclick=()=>dlg.remove();
               document.body.append(dlg);
             };
-            chat.prepend(a);
+            a.style.flexShrink="0";
+            if(mode==="reverse")chat.append(a);
+            else chat.prepend(a);
           }
-          chat.scrollTop+=chat.scrollHeight-height;
+          // In column-reverse the origin is the bottom. Adding older rows
+          // above the viewport already keeps the previous preview in place.
+          if(mode!=="reverse")chat.scrollTop+=chat.scrollHeight-height;
         }
-        add(3);
+        add(mode==="private_thread"?3:4);
         chat.scrollTop=chat.scrollHeight;
         chat.onscroll=()=>{
-          if(chat.scrollTop>1 || pending)return;
+          const edge=mode==="reverse"?chat.clientHeight-chat.scrollHeight:0;
+          if(!opened.length || chat.scrollTop>edge+1 || pending)return;
           if(total===3){add(4);return;}
-          if(document.querySelector("[role=dialog]") || total>=8)return;
+          if(mode==="private_thread" && (opened.at(-1)!==total-1 || total>=8))return;
+          if(document.querySelector("[role=dialog]") || total>=12)return;
           requests++;
-          pending=setTimeout(()=>{pending=null;add(total+2);},900);
+          if(mode==="skeleton") {
+            const slot=document.createElement("section");
+            slot.setAttribute("aria-busy","true");
+            slot.innerHTML='<a href="/reel/placeholder/">Waiting</a>';
+            slot.onclick=e=>{e.preventDefault();opened.push(-1)};
+            chat.prepend(slot);
+            pending=setTimeout(()=>{
+              slot.remove();
+              pending=null;
+              add(total+4);
+            },2050);
+            return;
+          }
+          pending=setTimeout(()=>{pending=null;add(total+(mode==="private_thread"?2:4));},900);
         };
       </script>`});
     });
-    await page.goto("https://www.instagram.com/direct/t/private_thread/");
     const idle='[data-swiper="direct"]:not([aria-busy])';
     const check=async n=>{
       await page.waitForSelector(idle);
@@ -74,6 +96,20 @@ const ext=path.resolve("extension");
       await page.mouse.wheel(0,-120);
       await page.waitForTimeout(210);
     };
+    for (const mode of ["normal","reverse","skeleton"]) {
+      await page.goto("https://www.instagram.com/direct/t/"+mode+"/");
+      await page.getByText("Sensitive_message_0",{exact:true}).click();
+      await check(0);
+      await page.mouse.move(260,200);
+      for(let n=1;n<11;n++){
+        await swipe();
+        await check(n);
+      }
+      assert.deepEqual(await page.evaluate(()=>opened),Array.from({length:11},(_,n)=>n));
+      assert.equal(await page.evaluate(()=>requests),2,mode+" page request count");
+      console.log(mode,"4 → 5 and 8 → 9 in one swipe OK");
+    }
+    await page.goto("https://www.instagram.com/direct/t/private_thread/");
     await page.getByText("Sensitive_message_0",{exact:true}).click();
     await page.waitForFunction(()=>total===4);
     await page.mouse.move(260,200);

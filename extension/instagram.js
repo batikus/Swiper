@@ -62,6 +62,11 @@
 
   function identify(element, list) {
     if (!visible(element) || element.closest(exclude)) return;
+    // A skeleton can already carry a permalink. Wait for its own row or
+    // page to commit, but keep the existing cards usable during list loads.
+    const pending = element.closest('[aria-busy="true"],[role="progressbar"]');
+    if (pending && pending !== list && list.contains(pending) &&
+        (!pending.contains(list.firstElementChild) || !pending.contains(list.lastElementChild))) return;
     const link = element.closest("a[href]");
     if (link && (link.origin !== location.origin || !permalink.test(link.pathname) ||
         link.target && link.target !== "_self")) return;
@@ -86,7 +91,8 @@
     if (action.matches('button[type="submit"],[aria-pressed]') || action.closest("form")) return;
     const id = row?.dataset.messageId || row?.dataset.itemId || "";
     const src = element.currentSrc || element.src || element.poster || thumb?.currentSrc || thumb?.src;
-    const background = element.style.backgroundImage || (card && action.querySelector('[style*="background-image"]')?.style.backgroundImage);
+    const background = element.style.backgroundImage ||
+      action.querySelector('[style*="background-image"]')?.style.backgroundImage;
     // A Direct preview can turn from a button into a permalink on return.
     // Keep the message identity stable across that change.
     const shared = id && link && row.querySelectorAll('a[href*="/p/"],a[href*="/reel/"],a[href*="/reels/"]').length > 1;
@@ -333,11 +339,11 @@
       const top = usable(s,s.current) ? s.current.element.getBoundingClientRect().top : null;
       try {
         if (fillReady(s) || performance.now() < s.retryAfter) return;
-        await scanHistory(s,-1,running,true);
+        await scanHistory(s,-1,running,until,"fill");
         if (running() && !fillReady(s)) s.retryAfter = performance.now()+8000;
         // Bring the original card back into a virtualized conversation
         // without opening it. A user swipe takes priority at every await.
-        if (running() && !usable(s,s.current)) await scanHistory(s,0,running,false);
+        if (running() && !usable(s,s.current)) await scanHistory(s,0,running,until);
       } catch {
         // A foreground swipe always rechecks the live conversation.
         s.retryAfter = performance.now()+3000;
@@ -355,7 +361,10 @@
     const oldest = s.items[0];
     const mounted = new Set(merge(s,batch,direction || s.lastTravel || 0));
     s.mountedCount = batch.length;
-    if (s.panel && oldest !== s.items[0]) s.loadedBehindViewer = true;
+    if (s.panel && oldest !== s.items[0]) {
+      s.backgroundFrontier = s.items[0];
+      s.scrollPinned = false;
+    }
     const first = s.items.findIndex(item=>mounted.has(item));
     const last = s.items.findLastIndex(item=>mounted.has(item));
     if (first >= 0) s.range = {first:s.items[first],last:s.items[last]};
@@ -364,8 +373,7 @@
   async function seek(s, direction, timeout = SEARCH_MS) {
     const scroll = s.scroll;
     const start = scroll.scrollTop;
-    const anchor = s.current.element;
-    const top = anchor.getBoundingClientRect().top;
+    const top = usable(s,s.current) ? s.current.element.getBoundingClientRect().top : null;
     const began = performance.now();
     const deadline = until(s,timeout);
     const search = s.search = { direction, cancelled:false };
@@ -373,7 +381,7 @@
       (s.panel ? visible(s.panel) : thread() === s.thread);
     try {
       s.host.setAttribute("data-searching", "");
-      const target = await scanHistory(s,direction,running,false);
+      const target = await scanHistory(s,direction,running,deadline);
       if (running() && target) {
         trace(s,"found",direction,performance.now()-began);
         return target;
@@ -381,7 +389,8 @@
       trace(s,search.cancelled ? "cancelled" : performance.now()>=deadline ? "deadline" : "stalled",
         direction,performance.now()-began);
       if (valid(s) && scroll.isConnected) {
-        const offset = anchor.isConnected ? anchor.getBoundingClientRect().top - top : start - scroll.scrollTop;
+        const offset = top !== null && usable(s,s.current) ?
+          s.current.element.getBoundingClientRect().top - top : start - scroll.scrollTop;
         if (Math.abs(offset)>1) scroll.scrollBy({top:offset, behavior:"instant"});
       }
     } finally {
@@ -391,103 +400,172 @@
     }
   }
 
-  // Background filling and foreground navigation never drive the same list
-  // concurrently. A virtualized target may be newer than the mounted rows
-  // even when the requested direction is "previous".
-  async function scanHistory(s, direction, running, filling) {
+  function bounds(scroll) {
+    const range = Math.max(0,scroll.scrollHeight-scroll.clientHeight);
+    return getComputedStyle(scroll).flexDirection === "column-reverse"
+      ? {min:-range,max:0,range} : {min:0,max:range,range};
+  }
+
+  function loading(list) {
+    return list.matches('[aria-busy="true"]') ||
+      [...list.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible);
+  }
+
+  // Subscribe BEFORE scrolling. React may patch the attributes of the same
+  // nodes, replace the whole window, or prepend text with no change in height.
+  // Batch mutations, and never let animation/typing extend the deadline.
+  function movePage(s, direction, position, deadline, running, edgeWait) {
+    const list = s.list, scroll = s.scroll;
+    const before = scroll.scrollTop, height = scroll.scrollHeight;
+    const first = s.range?.first, last = s.range?.last, count = s.items.length;
+    const boundary = direction < 0 ? list.firstElementChild : list.lastElementChild;
+    const started = performance.now();
+    const limit = Math.min(deadline,started + (edgeWait ? 7000 : 240));
+    return new Promise((resolve,reject) => {
+      let timer, pending, ended = false, rowsChanged = false;
+      const observer = new MutationObserver(records => {
+        if (records.some(r => r.type === "characterData" ||
+          (r.type === "attributes" && /^(data-message-id|data-item-id|aria-rowindex)$/.test(r.attributeName)))) {
+          rowsChanged = true;
+        }
+        queue();
+      });
+      const size = new ResizeObserver(queue);
+      const stop = () => finish("stop");
+      function finish(result,error) {
+        if (ended) return;
+        ended = true;
+        clearTimeout(timer);
+        clearTimeout(pending);
+        observer.disconnect();
+        size.disconnect();
+        scroll.removeEventListener("scroll",queue);
+        s.events.signal.removeEventListener("abort",stop);
+        if (s.endWait === stop) s.endWait = null;
+        if (error) reject(error);
+        else resolve(result);
+      }
+      function queue() {
+        if (!ended && !pending) pending = setTimeout(inspect,48);
+      }
+      function inspect() {
+        clearTimeout(pending);
+        pending = null;
+        try {
+          if (!running()) return stop();
+          if (!scroll.isConnected || !list.isConnected) return finish("remount");
+          refreshHistory(s,direction);
+          const changed = count !== s.items.length || first !== s.range?.first ||
+            last !== s.range?.last || (boundary && !boundary.isConnected);
+          const now = performance.now();
+          if (changed) return finish("page");
+          if (now < limit && edgeWait && loading(list)) return;
+          if (rowsChanged || height !== scroll.scrollHeight) return finish("layout");
+          if (!edgeWait || Math.abs(scroll.scrollTop-position)>2) {
+            return finish(Math.abs(scroll.scrollTop-before)<2 ? "reset" : "move");
+          }
+          if (now >= limit || now-started >= edgeWait) finish("idle");
+        } catch (error) { finish(null,error); }
+      }
+      function timeout() {
+        inspect();
+        if (!ended) {
+          const now = performance.now();
+          const next = now < started+edgeWait ? started+edgeWait : limit;
+          timer = setTimeout(timeout, Math.max(1,Math.min(next,limit)-now));
+        }
+      }
+      try {
+        s.endWait = stop;
+        s.events.signal.addEventListener("abort",stop,{once:true});
+        observer.observe(list,{subtree:true,childList:true,characterData:true,attributes:true,
+          attributeFilter:["href","src","srcset","style","class","aria-busy","role","aria-label",
+            "data-message-id","data-item-id","aria-rowindex"]});
+        size.observe(scroll);
+        if (list.firstElementChild) size.observe(list.firstElementChild);
+        scroll.addEventListener("scroll",queue,{passive:true});
+        scroll.scrollTo({top:position,behavior:"instant"});
+        if (Math.abs(before-position)<1) scroll.dispatchEvent(new Event("scroll"));
+        timer = setTimeout(timeout,Math.min(limit-started,edgeWait || 90));
+        queue();
+      } catch (error) { finish(null,error); }
+    });
+  }
+
+  // One owner drives the chat. "fill" builds the buffer, "handoff" waits
+  // for the next older page while Direct is active, "seek" finds an exact
+  // neighbour (direction 0 remounts the original card).
+  async function scanHistory(s, direction, running, deadline, mode = "seek") {
+    const oldest = s.items[0];
     let moved = 0, retries = 0, reversals = 0, resets = 0;
     while (running()) {
       if (!reconnect(s)) break;
       refreshHistory(s,moved);
       const target = adjacent(s,direction);
-      if (filling ? fillReady(s) : usable(s,target)) return target;
+      if (mode === "fill" && fillReady(s)) return;
+      if (mode === "handoff" && (s.items[0] !== oldest || !usable(s,oldest))) return;
+      if (mode === "seek" && usable(s,target)) return target;
       let travel = direction;
-      if (!filling && target && s.range) {
+      if (mode === "seek" && target && s.range) {
         const index = s.items.indexOf(target);
         if (index < s.items.indexOf(s.range.first)) travel = -1;
         if (index > s.items.indexOf(s.range.last)) travel = 1;
       }
-      const scroller = s.scroll;
-      if (!travel) break;
-      if (retries && travel < 0 && usable(s,s.current)) {
-        // Instagram can move scrolling to a new wrapper without removing
-        // the original list. isConnected alone does not detect this.
-        const scope = scopeFor(s.current.element);
-        if (scope.scroll !== scroller && scope.scroll !== document.scrollingElement) {
-          Object.assign(s,scope);
-          if (s.panel) maskChat(s,s.panel);
-          await delay(65);
-          continue;
-        }
-      }
-      if (moved && moved !== travel && ++reversals > 2) break;
+      if (!travel || (moved && moved !== travel && ++reversals > 2)) break;
       if (!moved && s.lastTravel === -travel && s.movedAt) {
-        // Let the last background request settle before reversing it.
+        // An in-flight virtual page can still arrive after prefetch stops.
         const remaining = 240 - (performance.now() - s.movedAt);
         if (remaining > 0) { await delay(Math.ceil(remaining)); continue; }
       }
-      if (travel > 0 && !moved && !target && atLatest(scroller)) break;
-      const top = scroller.scrollTop, height = scroller.scrollHeight;
-      const edge = travel < 0 ? s.list.firstElementChild : s.list.lastElementChild;
-      const frontier = travel < 0 ? s.range?.first : s.range?.last;
-      const mounted = usable(s,frontier);
-      const delta = Math.max(160, Math.floor(scroller.clientHeight * .85));
-      scroller.scrollBy({top:travel * delta, behavior:"instant"});
-      s.lastTravel = moved = travel;
-      s.movedAt = performance.now();
-      if (Math.abs(scroller.scrollTop - top) > 1) {
-        retries = 0;
-        await delay(110);
-        // A locked Direct thread can reset scrollTop on every frame.
-        // Measuring immediately after scrollBy alone looks like progress.
+      if ((!moved || retries || resets) && usable(s,s.current)) {
+        const scope = scopeFor(s.current.element);
+        if (scope.scroll !== s.scroll && scope.scroll !== document.scrollingElement) {
+          Object.assign(s,scope);
+          if (s.panel) maskChat(s,s.panel);
+          continue;
+        }
+      }
+      const scroll = s.scroll;
+      if (travel > 0 && !moved && !target && atLatest(scroll)) break;
+      const {min,max,range} = bounds(scroll);
+      const edge = travel < 0 ? min : max;
+      const step = Math.max(1, Math.floor(scroll.clientHeight * .78));
+      const here = scroll.scrollTop;
+      let position = Math.max(min, Math.min(max,here + travel*step));
+      if (Math.abs(here-edge)<2 && range > 2 && !loading(s.list)) {
+        // Re-enter the loading zone from outside. Stay clear of the other
+        // sentinel in a short two-way virtual list.
+        const away = Math.min(scroll.clientHeight*1.25,range > step ? range-24 : range/2);
+        const result = await movePage(s,travel,edge-travel*away,deadline,running,0);
         if (!running()) return;
-        if (height === scroller.scrollHeight && Math.abs(scroller.scrollTop-top)<2 &&
-            (!mounted || usable(s,frontier))) {
-          if (++resets >= 2) {
+        if (result !== "move") {
+          if (result === "reset" && ++resets >= 2) {
             if (s.panel && travel < 0) s.scrollPinned = true;
             break;
           }
-        } else resets = 0;
-        continue;
+          continue;
+        }
+        position = edge;
       }
-
-      // Re-enter the loading zone. Some lists start at the edge, others keep
-      // scrollHeight unchanged when a page replaces a page of text.
-      if (travel < 0) {
-        // A small nudge can leave the pagination sentinel in view forever.
-        // On the second attempt leave the loading zone for a full viewport,
-        // without reaching the opposite end of a short virtual list.
-        const range = Math.max(0,height - scroller.clientHeight);
-        const nudge = retries && range > scroller.clientHeight
-          ? Math.min(scroller.clientHeight*1.25,range-24)
-          : Math.min(retries ? delta : 100,range/2);
-        scroller.scrollBy({top:nudge,behavior:"instant"});
-        await delay(retries ? 200 : 85);
-        if (!running()) return;
-        // A virtual list may already have replaced this page while we
-        // waited. Scan it before another scroll can skip the new rows.
-        if ((edge && !edge.isConnected) || scroller.scrollHeight !== height ||
-            (mounted && !usable(s,frontier))) continue;
-        scroller.scrollTo({top,behavior:"instant"});
-        scroller.dispatchEvent(new Event("scroll"));
-      }
-      const prior = s.items.length;
-      const changed = () => {
-        if (!running() || !scroller.isConnected || scroller.scrollHeight !== height ||
-            Math.abs(scroller.scrollTop-top)>2 || (edge && !edge.isConnected)) return true;
-        refreshHistory(s,travel);
-        return s.items.length !== prior || (mounted && !usable(s,frontier)) ||
-          (!filling && usable(s,adjacent(s,direction)));
-      };
-      const wait = travel > 0 ? 520 : retries ? (filling ? 3200 : 800) : 650;
-      let progress = await waitFor(s,changed,wait);
-      if (!progress && travel < 0 && running() && [...scroller.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible)) {
-        progress = await waitFor(s,changed,filling ? 7000 : 4500);
-      }
+      s.lastTravel = moved = travel;
+      s.movedAt = performance.now();
+      const atEdge = Math.abs(position-edge)<2;
+      const wait = mode === "handoff" ? 1500 : travel > 0 ? 600 :
+        retries ? (mode === "fill" ? 3000 : 1050) : 750;
+      const result = await movePage(s,travel,position,deadline,running,atEdge ? wait : 0);
       if (!running()) return;
-      if (progress) retries = 0;
-      else if (travel > 0 || ++retries >= 2) break;
-      await delay(100);
+      if (result === "reset") {
+        if (++resets >= 2) {
+          if (s.panel && travel < 0) s.scrollPinned = true;
+          break;
+        }
+      } else resets = 0;
+      if (result === "page") {
+        trace(s,"page",travel,performance.now()-s.movedAt);
+        retries = 0;
+      } else if (result === "idle") {
+        if (travel > 0 || mode === "handoff" || ++retries >= 2) break;
+      }
     }
   }
 
@@ -513,30 +591,28 @@
     return waitFor(s, ready, 5500);
   }
 
-  // Use an already requested switch to ask Direct for the next page. If
-  // pagination is suspended behind the dialog, this is the one interval
-  // where the chat is active and there is a known post to open regardless.
+  // Give the native list one complete page request before opening its last
+  // known card. Opening the player can cancel even a request already sent.
   async function prepareOlder(s, target) {
-    if (target !== s.items[0] || !usable(s,target) || !usable(s,s.current)) return;
-    const scroll = s.scroll;
-    if (scroll === document.scrollingElement) return;
-    const reverse = getComputedStyle(scroll).flexDirection === "column-reverse";
-    const edge = reverse ? scroll.clientHeight-scroll.scrollHeight : 0;
-    const here = () => valid(s) && thread() === s.thread && scroll.isConnected;
-    if (Math.abs(scroll.scrollTop-edge)<2 && scroll.scrollHeight>scroll.clientHeight) {
-      scroll.scrollBy({top:Math.min(100,(scroll.scrollHeight-scroll.clientHeight)/2),behavior:"instant"});
-      await delay(50);
+    if (target !== s.items[0] || !usable(s,target) || !usable(s,s.current) ||
+        s.scroll === document.scrollingElement) return;
+    const search = s.search = {direction:-1,cancelled:false};
+    const deadline = until(s,3200);
+    const running = () => valid(s) && thread() === s.thread &&
+      !search.cancelled && performance.now()<deadline;
+    const began = performance.now();
+    try {
+      s.host.setAttribute("data-searching","");
+      await scanHistory(s,-1,running,deadline,"handoff");
+      if (s.items[0] !== target) {
+        s.retryAfter = 0;
+        trace(s,"handoff-ready",-1,performance.now()-began);
+      } else trace(s,"handoff-empty",-1,performance.now()-began);
+    } finally {
+      s.cancelled = search.cancelled;
+      s.search = null;
+      s.host.removeAttribute("data-searching");
     }
-    if (!here() || !usable(s,target)) return;
-    s.lastTravel = -1;
-    s.movedAt = performance.now();
-    scroll.scrollTo({top:edge,behavior:"instant"});
-    scroll.dispatchEvent(new Event("scroll"));
-    await waitFor(s,()=>{
-      if (!here()) return true;
-      refreshHistory(s,-1);
-      return s.items[0] !== target || !usable(s,target);
-    },260);
   }
 
   // The dialog can close before all Direct previews remount. A previously
@@ -755,6 +831,7 @@
     if (s.busy) {
       if (s.search?.direction === -direction) {
         s.search.cancelled = true;
+        s.endWait?.();
         s.reverse = direction;
       }
       return;
@@ -762,6 +839,7 @@
     s.busy = true;
     s.cancelled = false;
     ++s.generation;
+    s.endWait?.();
     clearTimeout(s.fillTimer);
     s.host.setAttribute("aria-busy","true");
     s.host.removeAttribute("aria-label");
@@ -777,6 +855,7 @@
       if (liveChat) refreshHistory(s,0);
       let target = adjacent(s,direction);
       const older = direction < 0;
+      const backgroundActive = s.backgroundFrontier === s.items[0] && !s.scrollPinned;
       const edge = older && s.edge?.item === s.current ? s.edge : null;
       trace(s,"swipe",direction);
       // Re-read mounted rows first: newly arrived content always wins, even
@@ -786,7 +865,7 @@
         return reportProblem(s,"No new items. Try again shortly");
       }
       if (liveChat && !usable(s,target)) {
-        const probe = older && !target && (!s.loadedBehindViewer || s.scrollPinned);
+        const probe = older && !target && !backgroundActive;
         const timeout = edge ? 300 : probe ? 1200 : SEARCH_MS;
         target = await seek(s,direction,timeout);
       }
@@ -794,7 +873,7 @@
       // A successful page earlier in the session says nothing about whether
       // Instagram still paginates behind this particular viewer. A second
       // explicit swipe at the same boundary permits one covered retry.
-      const initial = !s.hasSwitched && (!liveChat || !s.loadedBehindViewer || s.scrollPinned);
+      const initial = !s.hasSwitched && (!liveChat || !backgroundActive || s.scrollPinned);
       const unlock = !target && older && (initial || edge) &&
         (!edge || performance.now() >= edge.retryAt) && (!liveChat || usable(s,s.current));
       if (!target && !unlock) {
@@ -841,7 +920,8 @@
         }
       } else {
         if (older) await prepareOlder(s,target);
-        if (!usable(s,target)) target = await seek(s,direction);
+        if (s.cancelled) target = null;
+        else if (!usable(s,target)) target = await seek(s,direction);
       }
       if (!valid(s)) return closeSession(s);
       if (target) target = await verifyNeighbour(s,direction);
@@ -967,6 +1047,7 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         s.search.cancelled = true;
+        s.endWait?.();
         s.reverse = null;
         return;
       }

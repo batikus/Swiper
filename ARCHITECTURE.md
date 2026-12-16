@@ -1,4 +1,4 @@
-# Swiper 1.2.6 · Architecture and debugging
+# Swiper 1.3.0 · Architecture and debugging
 
 ## Where the code runs
 
@@ -19,7 +19,7 @@ The content script runs in the extension’s isolated world and shares the DOM w
 1. A capture-phase `click` listener detects a trusted gesture inside `/direct/t/…`. It records the selected element, conversation, history position, and any open dialogs. A `navigation.currententrychange` listener also detects some viewers opened on `pointerdown`.
 2. `scopeFor` walks up the card’s ancestors. It prefers a container with `overflow-y: auto` or `scroll`, a usable scroll range, and several message rows. Otherwise it falls back to the detected group and the document scroller.
 3. `collect` and `identify` classify post links, videos, images, and buttons that look like cards. They filter out avatars and reaction controls, among other elements. A link inside a clickable wrapper takes priority. Swiper sorts `getBoundingClientRect()` values from top to bottom, then left to right. This also handles `column-reverse` lists.
-4. `begin` waits up to 6.5 seconds for `viewer` to find the new dialog. `attach` mounts the controls in a closed shadow root, with separate manual popovers for the controls and spinner. `maskChat` marks the subtree behind the viewer. CSS changes its opacity and disables pointer events while keeping the list measurable.
+4. `begin` waits up to 6.5 seconds for `viewer` to find the new dialog. `attach` mounts the controls in a closed shadow root, with separate manual popovers for the controls and spinner. `maskChat` marks the subtree behind the viewer. CSS covers it with a dark background and disables pointer events. The list retains its dimensions and opacity so previews can keep loading.
 5. The wheel listener tracks vertical motion. It accumulates 36 units and groups events until a 180 ms pause. Comments and text fields retain native scrolling. Arrow keys and vertical swipes call the same `step` function.
 
 ## Data model and virtualized lists
@@ -48,13 +48,23 @@ These checks are heuristic. A row missing entirely from the DOM has no verifiabl
 
 `warm` creates an `Image` for the thumbnail and, when possible, a `link rel="prefetch"` for the video URL or Instagram permalink. If the chat exposes only a permalink, the request fetches the post page. Instagram and Chrome determine video availability, downloads, and cache reuse. The preload target counts discovered cards.
 
-`scanHistory` scrolls by about 85% of the viewport, with a minimum of 160 px. At the boundary, it moves away and back to trigger loading. It checks rows again even if the height stays the same. Two consecutive resets of `scrollTop` within a scan suggest the chat may be locked. If the target is newer than the mounted rows, even an upward swipe can require scrolling the chat down.
+### One loader for three operations
+
+`scanHistory` supports three modes. `fill` prepares previews in the background. `seek` looks for the exact neighbor or the original card during recovery. `handoff` requests an older page while switching to the last known card, when the viewer is temporarily closed behind the transition. Direct handles the actual loading in all three modes.
+
+1. Before scrolling, `movePage` registers a [MutationObserver](https://developer.mozilla.org/en-US/docs/Web/API/MutationObserver/observe) on the chat subtree. It watches nodes, text, and selected attributes including IDs, links, sources, and loading state. A `ResizeObserver` and the `scroll` event signal layout changes.
+2. A normal step covers 78% of the viewport so consecutive windows overlap. `bounds` handles [negative scrollTop values](https://developer.mozilla.org/en-US/docs/Web/API/Element/scrollTop). If the list is at the edge and idle, Swiper moves out of the loading zone and back in to trigger Direct.
+3. Swiper batches notifications over 48 ms. It compares the first and last mounted cards, the known media count, the presence of the boundary node, and layout changes. A page of text-only messages may require another scroll. A placeholder marked busy is excluded even when it already contains a link.
+4. Message objects anchor the order. When the mounted window is older than the target, Swiper scrolls down even during an upward swipe. It uses the verified card offset to restore the position when possible. The content script implements the same principle as [stable keys in virtualized chats](https://tanstack.com/virtual/latest/docs/chat).
+5. Each move cleans up observers, timers, and listeners. A swipe invalidates the previous generation and wakes the pending wait through `endWait`. Esc or an opposite gesture interrupts the search. A timer caps each wait even when the site keeps emitting events.
+
+A [WebCompat report](https://webcompat.com/issues/212599) describes a virtualized Direct list and a positioning issue in Firefox. It helps inform simulations, though Instagram’s DOM in Chrome may differ.
 
 ## Why navigation could stall after the fourth Reel
 
-In 1.2.5, recovery with the viewer closed depended on `!s.hasSwitched`. The first successful switch disabled that path for the rest of the session. Also, `loadedBehindViewer` could remain true after a successful load even if Instagram later paused pagination. An upward search could then take 25 seconds and the next gesture would repeat the same attempt.
+In 1.2.6, a Chromium simulation reproduced the stall with four previews and a request requiring 900 ms of active chat time. `prepareOlder` waited at most 260 ms before opening the last card. Reopening the player cancelled the simulated request. On the next gesture, the player stayed at index 3, the fourth Reel.
 
-Version 1.2.6 tracks attempts per card. After one or more successful switches, the following rules apply.
+In 1.3.0, the covered chat uses the shared loader. Page arrival can end the wait immediately. At the boundary, Swiper observes the list for 1.5 seconds without loading signals. If Direct shows activity, preparation can take up to 3.2 seconds in total. A previous successful load with the viewer open applies only to the same boundary card.
 
 | Event | Behavior |
 |---|---|
@@ -76,6 +86,7 @@ The vertical transition lasts 280 ms with 16 ms of overlap. Reduced motion skips
 | Operation | Time limit |
 |---|---|
 | Normal foreground search | Up to 5.5 s |
+| Preparation before opening the last known card | Up to 3.2 s |
 | Brief check when pagination appears suspended | 1.2 s |
 | Check on a second swipe from the same card | 300 ms |
 | Search in the covered chat | Up to 3 s |
@@ -92,6 +103,8 @@ Open **DevTools → Console**, enable **Verbose**, and filter for `[Swiper:Direc
 |---|---|
 | `known`, `mounted`, `index` | Known cards, cards found in the last scan, and current index. Loading older rows can increase the index |
 | `pinned`, `viewer` | Whether Swiper detected repeated scroll resets and whether it has a viewer reference |
+| `page` | The mounted window or known cards changed. Check `known` to see whether new media arrived |
+| `handoff-ready`, `handoff-empty` | Preparation before the last card found an older item or finished without one |
 | `found`, `stalled`, `deadline`, `cancelled` | Search outcome. `ms` gives the elapsed time |
 | `edge-miss`, `edge-retry` | First unsuccessful attempt or a retry in the covered chat |
 | `cooldown` | Recovery already attempted. `ms` gives the remaining wait |
@@ -105,4 +118,4 @@ A typical trace shows `swipe → stalled → edge-miss → unchanged`, followed 
 
 ## Reproducing the tests
 
-Install the dependencies in the [README](README.md) and run `node tests/retry.cjs` from the repository root. The test intercepts requests in a temporary Chromium profile. The first page loads with the dialog open, while subsequent pages require it to stay closed for at least 900 ms. The test checks Reel order, two recoveries, a persistent loading indicator, the cooldown, and the absence of fixture data in logs. The live DOM may differ from the simulation.
+Install the dependencies in the [README](README.md) and run `node tests/retry.cjs` from the repository root. The test intercepts requests in a temporary Chromium profile. It checks navigation to the fifth and ninth Reels with normal and reversed lists and a placeholder lasting 2.05 seconds. It also simulates closed-dialog recovery, a persistent loading indicator, and the cooldown. It verifies that logs exclude fixture data. The live DOM may differ from the simulation.
