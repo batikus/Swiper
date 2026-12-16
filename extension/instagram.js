@@ -249,7 +249,6 @@
     for (const asset of s.assets?.values() || []) asset.release();
     s.releaseView?.();
     s.host?.remove();
-    delete globalThis.__swiperStopDirect;
   }
 
   // Reconnect nodes after a virtual list is re-rendered. Prefer identity to
@@ -1180,7 +1179,6 @@
       @media(prefers-reduced-motion:reduce){i{animation:none}}
     </style><div><i></i></div>`;
     const stop = () => closeSession(s);
-    globalThis.__swiperStopDirect = stop;
     root.querySelectorAll("nav button").forEach((btn,i) => {
       btn.onclick = e => { e.stopPropagation(); if (e.isTrusted) step(s,i ? 1 : -1); };
     });

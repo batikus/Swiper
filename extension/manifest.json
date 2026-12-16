@@ -1,19 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Swiper",
-  "description": "Switch between full-screen videos across open tabs or browse photos and Reels in order in Instagram chats.",
+  "description": "Browse Reels, photos, and posts in the order they were shared in Instagram Direct using your mouse wheel or arrow keys.",
   "version": "1.3.3",
   "minimum_chrome_version": "116",
-  "permissions": ["scripting", "storage"],
-  "host_permissions": ["http://*/*", "https://*/*", "file:///*"],
-  "background": { "service_worker": "worker.js" },
   "content_scripts": [
-    {
-      "matches": ["http://*/*", "https://*/*", "file:///*"],
-      "all_frames": true,
-      "js": ["fullscreen.js"],
-      "run_at": "document_start"
-    },
     {
       "matches": ["https://www.instagram.com/*", "https://instagram.com/*", "https://m.instagram.com/*"],
       "js": ["instagram.js"],
@@ -21,10 +12,6 @@
       "run_at": "document_start"
     }
   ],
-  "action": {
-    "default_title": "Swiper",
-    "default_popup": "popup.html"
-  },
   "icons": {
     "16": "icons/16.png",
     "32": "icons/32.png",

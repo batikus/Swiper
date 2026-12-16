@@ -2,15 +2,12 @@
 
 ## Where the code runs
 
-The [Manifest V3 configuration](extension/manifest.json) registers two content scripts at `document_start`. Instagram Direct runs independently. The service worker handles video discovery across tabs.
+The [Manifest V3 configuration](extension/manifest.json) loads one content script at `document_start` in the main document of Instagram HTTPS pages. This lets Swiper detect navigation to Direct within the site. Version 1.3.3 runs without a service worker or access to other tabs.
 
 | Component | Responsibility |
 |---|---|
 | [instagram.js](extension/instagram.js) | Manages Direct sessions, DOM discovery, pagination, input, transitions, and recovery |
 | [instagram.css](extension/instagram.css) | Hides the conversation behind the popover while preserving its layout |
-| [fullscreen.js](extension/fullscreen.js) and [popup.js](extension/popup.js) | Start cross-tab playback from the player or popup |
-| [worker.js](extension/worker.js) | Scans tabs, queues videos, activates windows, and restores window state |
-| [player.js](extension/player.js) | Finds players and expands videos and their parent frames |
 
 ## From opening Direct to the first swipe
 
@@ -135,12 +132,8 @@ Open **DevTools → Console**, enable **Verbose**, and filter for `[Swiper:Direc
 
 A typical automatic recovery follows `swipe → deadline → edge-retry → dismissed → found → verified → changed`. If `known` grows and `index` changes without a `changed` event, older rows may have been prepended. A `deadline` alone does not establish that the chat history has ended.
 
-## Video playback across tabs
-
-`worker.js` serializes commands through a Promise chain. It queries tabs in regular windows and injects `player.js` into accessible frames on demand. The script finds videos even in open shadow roots, reports dimensions and playback state, and reconstructs the frame path. The worker stores the queue in `chrome.storage.session`, enters full screen, activates the tab, and sends commands along the frame chain. `expand` enlarges existing elements using popovers and temporary CSS rules. On exit, the worker restores window states and clears the session.
-
 ## Reproducing the tests
 
-`node tests/continuity.cjs` uses synthetic data to test buttons with a Clip icon and profile link, delayed image URLs, insertions between known messages, and a missing intermediate window on the return trip. A manual Chrome test in a real conversation covered the first eight items and back, then the first 22 items. It did not check every format or intermediate message.
+`node tests/continuity.cjs` uses synthetic data to test buttons with a Clip icon and profile link, delayed image URLs, insertions between known messages, and a missing intermediate window on the return trip.
 
 Install the dependencies in the [README](README.md) and run `node tests/retry.cjs` from the repository root. The test intercepts requests in a temporary Chromium profile. It checks navigation to the fifth and ninth Reels with normal and reversed lists and a placeholder lasting 2.05 seconds. It also simulates closed-dialog recovery, a persistent loading indicator, and the cooldown. It verifies that logs exclude fixture data. The live DOM may differ from the simulation.
