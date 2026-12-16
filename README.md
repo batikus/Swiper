@@ -1,4 +1,4 @@
-# Swiper 1.0.1 for Chrome
+# Swiper 1.0.2 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
@@ -35,7 +35,7 @@ The scan looks for visible HTML videos in regular windows and may include previe
 ## Instagram Direct
 
 1. Open a photo or Reel from a conversation on Instagram Web. When Swiper detects the viewer, a counter and two arrows appear on the right.
-2. Press **↑ or ←** for older messages and **↓ or →** for newer ones. You can also scroll over the media or swipe vertically. You can leave the extension popup closed.
+2. **Scroll up** or press **↑** for older items. **Scroll down** or press **↓** for newer ones. Over the comments column the wheel scrolls only comments, even at the ends. Arrow keys still work there unless you are typing. You can also use ←, →, or a vertical swipe.
 3. At the oldest loaded photo or Reel, press **↑** again. Swiper scrolls up to request older messages, crossing text-only sections until it finds media or the site stops loading. The counter updates as more items appear.
 4. During a search, press **Esc** or **Back to chat**. If loading is slow, try the arrow again. Closing the viewer or changing conversations ends the session.
 

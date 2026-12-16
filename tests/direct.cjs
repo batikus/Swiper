@@ -149,6 +149,9 @@ const ext = path.resolve("extension");
     // pointerdown. The real close control is a sibling of the dialog.
     await page.goto("https://www.instagram.com/direct/t/222/");
     await page.evaluate(()=>{
+      window.addEventListener("keydown", event => {
+        if (event.key === "ArrowUp" || event.key === "ArrowDown") event.stopImmediatePropagation();
+      },true);
       chat.onscroll=null;
       function card(id) {
         const el = document.createElement("a");
@@ -159,7 +162,12 @@ const ext = path.resolve("extension");
           e.preventDefault();
           history.pushState({},"","/p/"+id+"/");
           const modal = document.createElement("div");
-          modal.innerHTML='<button aria-label="Chiudi">X</button><div role="dialog" data-current="'+id+'"><article><video muted autoplay src="/demo.webm"></video></article></div>';
+          modal.innerHTML='<button aria-label="Chiudi">X</button><div role="dialog" style="inset:100px" data-current="'+id+'">'+
+            '<article style="display:flex"><div style="position:relative"><video muted autoplay src="/demo.webm"></video>'+
+            '<div class="over-video" style="position:absolute;inset:0"></div></div>'+
+            '<div style="width:290px"><header>Autore</header>'+
+            '<div id="comments" style="height:150px;overflow:auto"><ul><li style="height:500px">Risposta</li></ul></div>'+
+            '<textarea placeholder="Add a comment"></textarea></div></article></div>';
           modal.querySelector("button").style.zIndex="99";
           modal.querySelector("button").onclick=()=>{
             modal.remove();
@@ -180,6 +188,32 @@ const ext = path.resolve("extension");
     });
     await page.click("#transparent");
     await check("Latest_2");
+    const comments = page.locator("#comments");
+    await comments.hover();
+    await page.mouse.wheel(0,120);
+    await page.waitForFunction(()=>document.querySelector("#comments")?.scrollTop > 0);
+    await page.mouse.wheel(0,-600);
+    await page.waitForFunction(()=>document.querySelector("#comments")?.scrollTop === 0);
+    await page.mouse.wheel(0,-120);
+    await check("Latest_2");
+    await page.locator("#comments li").evaluate(el=>el.style.height="20px");
+    await comments.hover();
+    await page.mouse.wheel(0,-120);
+    await check("Latest_2");
+    await page.locator("header").hover();
+    await page.mouse.wheel(0,-120);
+    await check("Latest_2");
+    await page.locator("textarea").focus();
+    await page.keyboard.press("ArrowUp");
+    await check("Latest_2");
+    await page.locator("textarea").blur();
+    await page.locator(".over-video").hover();
+    await page.mouse.wheel(0,-40);
+    await check("First-1");
+    await page.mouse.move(35,400);
+    await page.mouse.wheel(0,120);
+    await check("Latest_2");
+    await comments.hover();
     await page.keyboard.press("ArrowUp");
     await check("First-1");
     await page.keyboard.press("ArrowDown");

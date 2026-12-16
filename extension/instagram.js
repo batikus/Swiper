@@ -14,6 +14,9 @@
   const visible = el => el?.isConnected && el.getClientRects().length &&
     el.checkVisibility({checkVisibilityCSS:true});
   let session;
+  // Capture before the site's own shortcuts, but only handle keys when a
+  // Direct media viewer has actually been recognized.
+  window.addEventListener("keydown", event => session?.onKey?.(event), true);
 
   function scopeFor(node) {
     const main = node.closest('main,[role="main"]') || document.body;
@@ -255,6 +258,29 @@
     } finally { s.busy = false; }
   }
 
+  // Instagram can put the list, header and reply field in separate wrappers.
+  // Leave the entire comments column alone, even at the ends of its scroll
+  // range or when there are too few comments to create a scrollbar.
+  function inComments(panel, target) {
+    if (!panel || !target?.closest) return false;
+    const root = panel.closest(dialog) || panel.closest("article") || panel;
+    const otherDialog = target.closest(dialog);
+    if (otherDialog && otherDialog !== root && !otherDialog.contains(root)) return true;
+    if (!root.contains(target)) return false;
+    const markers = 'ul,ol,[role="list"],[role="listitem"],[aria-label*="comment" i],a[href*="/c/"],textarea,[role="textbox"],[contenteditable="true"]';
+    let media, area = 0;
+    for (const el of root.querySelectorAll("video,img")) {
+      const size = el.clientWidth * el.clientHeight;
+      if (size > area) { media = el; area = size; }
+    }
+    for (let p = target; p && p !== root; p = p.parentElement) {
+      if (media && p.contains(media)) break;
+      if (p.matches(markers) || p.querySelector(markers)) return true;
+      if (p.scrollHeight > p.clientHeight + 1 && /scroll|auto/.test(getComputedStyle(p).overflowY)) return true;
+    }
+    return false;
+  }
+
   function attach(s) {
     const host = s.host = document.createElement("div");
     host.setAttribute("data-swiper","direct");
@@ -297,9 +323,10 @@
     document.documentElement.append(host);
     host.showPopover();
     const listen = (type,fn) => window.addEventListener(type,fn,{capture:true, passive:false, signal:s.events.signal});
-    const editable = e => e.target.closest?.('input,textarea,[contenteditable="true"],[role="textbox"]');
-    listen("keydown", e => {
-      if (!e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || editable(e) || document.fullscreenElement) return;
+    const editable = e => e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]');
+    const active = () => valid(s) && !document.fullscreenElement && (!s.cover.hidden || visible(s.panel));
+    s.onKey = e => {
+      if (!active() || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || editable(e)) return;
       if (e.key === "Escape") {
         if (!s.cover.hidden) { e.preventDefault(); e.stopImmediatePropagation(); }
         return stop();
@@ -309,30 +336,35 @@
       e.preventDefault();
       e.stopImmediatePropagation();
       if (!e.repeat) step(s,dir);
-    });
-    let last = 0, distance = 0;
+    };
+    let last = 0, distance = 0, swiped = false;
     listen("wheel", e => {
-      if (!e.isTrusted || e.ctrlKey || !e.deltaY || editable(e) || document.fullscreenElement) return;
-      if (s.cover.hidden && !e.target.closest?.("img,video,picture,canvas") &&
-          !e.composedPath().includes(host) && !s.panel?.contains(e.target)) return;
-      // Preserve scrolling in nested comment panes.
-      for (let p = e.target; p && p !== s.panel && p !== host; p = p.parentElement) {
-        if (p.scrollHeight > p.clientHeight+8 && /scroll|auto/.test(getComputedStyle(p).overflowY)) return;
+      if (!active() || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || !e.deltaY ||
+          Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (editable(e) || inComments(s.panel, e.target)) {
+        distance = 0;
+        swiped = false;
+        return;
       }
+      // Include the backdrop and transparent controls over the Reel.
       e.preventDefault();
       e.stopImmediatePropagation();
       const now = performance.now();
-      if (now-last > 200 || Math.sign(distance) !== Math.sign(e.deltaY)) distance = 0;
-      distance += e.deltaY * (e.deltaMode ? 40 : 1);
-      last = now;
-      if (Math.abs(distance) >= 45) {
-        step(s,distance > 0 ? 1 : -1);
+      if (now-last > 180 || Math.sign(distance) !== Math.sign(e.deltaY)) {
         distance = 0;
+        swiped = false;
+      }
+      last = now;
+      distance += e.deltaY * (e.deltaMode ? 48 : 1);
+      if (!swiped && Math.abs(distance) >= 36) {
+        swiped = true;
+        step(s,distance > 0 ? 1 : -1);
       }
     });
     let touch;
     listen("touchstart", e => {
-      touch = e.isTrusted && !editable(e) && e.touches.length === 1 && s.panel?.contains(e.target)
+      touch = e.isTrusted && !editable(e) && !inComments(s.panel, e.target) &&
+        e.touches.length === 1 && s.panel?.contains(e.target)
         ? e.touches[0] : null;
     });
     listen("touchend", e => {
