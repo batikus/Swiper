@@ -1,4 +1,4 @@
-# Swiper 1.3.1 for Chrome
+# Swiper 1.3.2 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
@@ -34,6 +34,8 @@ The scan looks for visible HTML videos in regular windows and may include previe
 
 ## Instagram Direct
 
+When you close the viewer with **X** or **Esc**, Swiper tries to center the last item you viewed. It briefly rechecks the position if Instagram rebuilds messages. Interacting with the chat stops the adjustment. During a search, the first Esc cancels the search.
+
 1. Open a Reel, photo, or photo post from an Instagram Web conversation. Two arrows appear on the right when Swiper detects the viewer. Chats with only photos work too. Each carousel counts as one post. Use Instagram’s controls to browse its slides.
 2. **Scroll up** or press **↑** for older items. **Scroll down** or press **↓** for newer ones. Over the comments column the wheel scrolls only comments, even at the ends. Arrow keys still work there unless you are typing. You can also use ←, →, or a vertical swipe.
 3. Swiper scrolls the conversation in the background to prepare up to **20 older Reels**, then looks for another 10 after every 10 you reach. Photos keep their place. If only previews are available, Swiper prepares images and post links. When the video itself is available, Swiper asks Chrome to preload it. The amount downloaded depends on Instagram and Chrome.
@@ -54,6 +56,8 @@ Full-screen detection requires site access. The button or popup starts scanning 
 Direct keeps media references in tab memory during navigation. Swiper does not export your history, use private APIs, send data to external services, or require another account.
 
 ## Development tests
+
+Run `node tests/return.cjs` to check the return position after a swipe and when closing the viewer while older messages load.
 
 The [technical guide](ARCHITECTURE.md) covers both modes, virtualized messages, and local logs. With a Reel open from Direct, press **F8** to toggle session diagnostics. In the DevTools Console, enable **Verbose** and filter for `[Swiper:Direct]`. Run `node tests/continuity.cjs` to simulate preview replacement and `node tests/retry.cjs` for slow pagination.
 

@@ -1,4 +1,4 @@
-# Swiper 1.3.1 · Architecture and debugging
+# Swiper 1.3.2 · Architecture and debugging
 
 ## Where the code runs
 
@@ -102,6 +102,16 @@ The vertical transition lasts 280 ms with 16 ms of overlap. Reduced motion skips
 | Separate recovery window once the player has closed | Up to 2.5 s |
 
 Deadlines use `performance.now()`. The shared budget caps nested waits, so the times in the table are not additive. These timeouts are cooperative. A busy main thread, suspended tab timers, rendering, and cleanup can add latency.
+
+## Returning to the conversation
+
+Before the viewer opens, `cardPosition` calculates the distance from the bottom needed to center the card. `openItem` updates `returnDistance` only after a successful switch. Temporary scrolling during preloading leaves this reference intact.
+
+On close, `closeSession` stops loading and disconnects observers. `returnToCard` locates the current card in the same conversation and calculates the offset from actual list dimensions, including `column-reverse` layouts. If the card is temporarily missing, the saved distance brings the list near the area Instagram needs to rebuild. Scrolling stays within the available range.
+
+Swiper rechecks the position for up to 2.2 seconds to handle late list replacements or shifts. It stops on the first input, a conversation change, or a new session. Closing the viewer internally during a switch does not trigger this procedure.
+
+`node tests/return.cjs` checks centering after X and Esc in normal and reversed lists, an empty area during preloading, and delayed container replacement. It also checks that the first manual wheel input overrides automatic restoration.
 
 ## Local diagnostics
 

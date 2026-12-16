@@ -18,7 +18,7 @@
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => el?.isConnected && el.getClientRects().length &&
     el.checkVisibility({checkVisibilityCSS:true});
-  let session;
+  let session, returning;
   // Capture before the site's own shortcuts, but only handle keys when a
   // Direct media viewer has actually been recognized.
   window.addEventListener("keydown", event => session?.onKey?.(event), true);
@@ -186,16 +186,68 @@
     branch?.setAttribute("data-swiper-chat","");
   }
 
-  function closeSession(s) {
+  // Capture before the native click. Direct may unmount the entire list as
+  // soon as the viewer opens. Older history grows above the newest message.
+  function cardPosition(scroll,item) {
+    const box = item.element.getBoundingClientRect();
+    const top = scroll === document.scrollingElement ? 0 :
+      scroll.getBoundingClientRect().top + scroll.clientTop;
+    const center = scroll.scrollTop + box.top + box.height/2 - top - scroll.clientHeight/2;
+    return bounds(scroll).max - center;
+  }
+
+  function returnToCard(s) {
+    returning?.abort();
+    const controller = returning = new AbortController();
+    const {signal} = controller;
+    const deadline = performance.now()+2200;
+    const post = location.pathname;
+    let timer, entered = false;
+    const stop = () => controller.abort();
+    signal.addEventListener("abort",()=>{
+      clearTimeout(timer);
+      if (returning===controller) returning=null;
+    },{once:true});
+    // Never fight a user who has already started browsing the conversation.
+    for (const type of ["wheel","touchstart","pointerdown","keydown","pagehide"]) {
+      window.addEventListener(type,stop,{capture:true,passive:true,signal});
+    }
+    function align() {
+      if (signal.aborted || session || performance.now()>=deadline) return stop();
+      if (thread()!==s.thread) {
+        // Escape is captured before Instagram handles the key.
+        if (entered || location.pathname!==post || !permalink.test(post)) return stop();
+      } else if (!visible(s.panel)) {
+        entered = true;
+        if (reconnect(s) && visible(s.scroll)) {
+          if (!usable(s,s.current)) refreshHistory(s,0);
+          const scroll=s.scroll;
+          const {min,max}=bounds(scroll);
+          // Prefer the live message over the saved coordinate. The latter
+          // brings back a virtualized row even when only a spacer is mounted.
+          const distance=usable(s,s.current) ? cardPosition(scroll,s.current) : s.returnDistance;
+          const target=Math.max(min,Math.min(max,max-distance));
+          if (Math.abs(scroll.scrollTop-target)>1) scroll.scrollTo({top:target,behavior:"instant"});
+        }
+      }
+      // The site can restore its own scroll offset or replace the list after
+      // the first paint. Re-resolve the card for a short, cancellable window.
+      timer=setTimeout(align,entered ? 85 : 24);
+    }
+    align();
+  }
+
+  function closeSession(s, restore = false) {
     if (!s || session !== s) return;
     session = null;
     clearInterval(s.monitor);
     clearTimeout(s.fillTimer);
+    s.events.abort();
+    if (restore) returnToCard(s);
     maskChat(s,null);
     s.loader?.remove();
     for (const asset of s.assets?.values() || []) asset.release();
     s.releaseView?.();
-    s.events.abort();
     s.host?.remove();
     delete globalThis.__swiperStopDirect;
   }
@@ -715,6 +767,7 @@
 
   async function openItem(s, item) {
     if (!valid(s) || thread() !== s.thread || !usable(s,item)) return;
+    const distance = cardPosition(s.scroll,item);
     // Click the verified card in the same task. Scrolling it to the edge
     // can recycle the entire batch before Instagram handles the click.
     s.historyIndex = navigation.currentEntry?.index;
@@ -731,6 +784,7 @@
       await waitForMedia(s);
       if (!valid(s) || !visible(s.panel)) return false;
       s.current = item;
+      s.returnDistance = distance;
       return true;
     }
   }
@@ -1136,7 +1190,7 @@
       if (!active() || !e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || editable(e)) return;
       if (e.key === "Escape") {
         if (!s.cover.hidden) { e.preventDefault(); e.stopImmediatePropagation(); }
-        return stop();
+        return closeSession(s,true);
       }
       const dir = {ArrowUp:-1,ArrowLeft:-1,ArrowDown:1,ArrowRight:1}[e.key];
       if (!dir) return;
@@ -1194,6 +1248,16 @@
       step(s, delta > 0 ? 1 : -1);
     });
     listen("pagehide", stop);
+    const checkExit = () => {
+      if (session===s && !s.busy && thread()===s.thread && !visible(s.panel) && !viewer(s)) {
+        closeSession(s,true);
+      }
+    };
+    // Run before the next paint for the native X, backdrop and Back button.
+    listen("click",()=>{ if (!s.busy) requestAnimationFrame(checkExit); });
+    navigation.addEventListener("currententrychange",()=>{
+      if (!s.busy && thread()===s.thread) requestAnimationFrame(checkExit);
+    },{signal:s.events.signal});
     s.monitor = setInterval(() => {
       if (!valid(s)) return stop();
       if (!s.busy && s.panel && !visible(s.panel)) {
@@ -1202,7 +1266,7 @@
           s.panel = replacement;
           maskChat(s,replacement);
         }
-        else if (thread() === s.thread) return stop();
+        else if (thread() === s.thread) return closeSession(s,true);
       }
       if (!s.busy && !s.mask?.isConnected && visible(s.panel) && reconnect(s)) maskChat(s,s.panel);
       if (!host.isConnected && document.documentElement) document.documentElement.append(host);
@@ -1211,8 +1275,10 @@
   }
 
   async function begin(context) {
+    returning?.abort();
     closeSession(session);
     const s = session = { ...context, events:new AbortController(), assets:new Map(),
+      returnDistance:cardPosition(context.scroll,context.current),
       origin:context.current, goal:INITIAL, generation:0, retryAfter:0, log:[] };
     s.panel = await waitFor(s, () => viewer(s), 6500);
     if (!s.panel || !valid(s)) return closeSession(s);
