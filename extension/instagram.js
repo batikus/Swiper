@@ -84,7 +84,11 @@
     const id = row?.dataset.messageId || row?.dataset.itemId || "";
     const src = element.currentSrc || element.src || element.poster || thumb?.currentSrc || thumb?.src;
     const background = element.style.backgroundImage || (card && action.querySelector('[style*="background-image"]')?.style.backgroundImage);
-    const key = (link && code(link.pathname)) || id || (src && new URL(src, location.href).pathname) ||
+    // A Direct preview can turn from a button into a permalink on return.
+    // Keep the message identity stable across that change.
+    const shared = id && link && row.querySelectorAll('a[href*="/p/"],a[href*="/reel/"],a[href*="/reels/"]').length > 1;
+    const key = (shared && code(link.pathname)) || id || (link && code(link.pathname)) ||
+      (src && new URL(src, location.href).pathname) ||
       background || (card && (element.textContent.trim() || label.trim()));
     const video = element.matches("video") || action.querySelector("video") ||
       /reel|video/i.test(label) || /\/reels?\//.test(link?.pathname || "");
@@ -99,6 +103,11 @@
     for (const el of list.querySelectorAll('img,video,a[href*="/reel/"],a[href*="/reels/"],a[href*="/p/"],[role="link"],[role="button"],button,[role="img"],[style*="background-image"]')) {
       const item = identify(el, list);
       if (!item || seen.has(item.action)) continue;
+      // A shared post often has a clickable wrapper AND a nested permalink.
+      // Prefer the link, without conflating separate shares of the same post.
+      if (item.action.matches("a[href]")) {
+        for (let p=item.action.parentElement; p && p!==list; p=p.parentElement) seen.delete(p);
+      }
       seen.set(item.action, item);
     }
     // Some Direct lists use flex-direction:column-reverse.
@@ -483,6 +492,32 @@
     return waitFor(s, ready, 5500);
   }
 
+  // Use an already requested switch to ask Direct for the next page. If
+  // pagination is suspended behind the dialog, this is the one interval
+  // where the chat is active and there is a known post to open regardless.
+  async function prepareOlder(s, target) {
+    if (target !== s.items[0] || !usable(s,target) || !usable(s,s.current)) return;
+    const scroll = s.scroll;
+    if (scroll === document.scrollingElement) return;
+    const reverse = getComputedStyle(scroll).flexDirection === "column-reverse";
+    const edge = reverse ? scroll.clientHeight-scroll.scrollHeight : 0;
+    const here = () => valid(s) && thread() === s.thread && scroll.isConnected;
+    if (Math.abs(scroll.scrollTop-edge)<2 && scroll.scrollHeight>scroll.clientHeight) {
+      scroll.scrollBy({top:Math.min(100,(scroll.scrollHeight-scroll.clientHeight)/2),behavior:"instant"});
+      await delay(50);
+    }
+    if (!here() || !usable(s,target)) return;
+    s.lastTravel = -1;
+    s.movedAt = performance.now();
+    scroll.scrollTo({top:edge,behavior:"instant"});
+    scroll.dispatchEvent(new Event("scroll"));
+    await waitFor(s,()=>{
+      if (!here()) return true;
+      refreshHistory(s,-1);
+      return s.items[0] !== target || !usable(s,target);
+    },260);
+  }
+
   // The dialog can close before all Direct previews remount. A previously
   // cached permalink can still be clickable while closer rows are loading.
   async function verifyNeighbour(s,direction) {
@@ -491,7 +526,13 @@
     while (valid(s) && thread() === s.thread && reconnect(s)) {
       refreshHistory(s,0);
       const next = adjacent(s,direction);
-      if (!usable(s,next)) return;
+      if (!usable(s,next)) {
+        // A brief gap between removing a placeholder and mounting its link
+        // should not send us straight back to the outgoing player.
+        if (performance.now() >= deadline) return;
+        await delay(65);
+        continue;
+      }
       const a = usable(s,s.current) ? s.current.element.getBoundingClientRect() : null;
       const b = next.element.getBoundingClientRect();
       // When the current row has been recycled, the edge of the new page
@@ -501,7 +542,8 @@
       if (end <= start) return next;
       const loading = [...s.list.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(el=>{
         const r = el.getBoundingClientRect();
-        return visible(el) && r.top < end && r.bottom > start;
+        return !el.contains(next.element) && !el.contains(s.current.element) &&
+          visible(el) && r.top < end && r.bottom > start;
       });
       if (!loading && (checkedGap || end-start < 120)) return next;
       if (performance.now() >= deadline) return;
@@ -539,7 +581,7 @@
     }
   }
 
-  async function restoreViewer(s) {
+  async function restoreViewer(s,playback) {
     if (!valid(s)) return;
     if (!visible(s.panel)) s.panel = viewer(s) || null;
     if (s.panel || thread() !== s.thread) return;
@@ -552,7 +594,13 @@
     },1800);
     if (!mounted) return;
     const original = usable(s,s.current) ? s.current : await seek(s,0);
-    if (original) await openItem(s,original);
+    if (!original || !await openItem(s,original) || !playback) return;
+    const restored = mainMedia(s.panel);
+    if (!restored?.matches("video") || !Number.isFinite(restored.duration)) return;
+    if (playback.time > 0 && playback.time < restored.duration) {
+      try { restored.currentTime = playback.time; } catch {}
+    }
+    if (playback.paused) restored.pause();
   }
 
   function mainMedia(panel) {
@@ -693,7 +741,7 @@
     s.host.setAttribute("aria-busy","true");
     s.host.removeAttribute("aria-label");
     s.status.textContent = "";
-    let reveal, changed = false;
+    let reveal, playback, changed = false;
     try {
       document.documentElement.append(s.loader);
       s.loader.showPopover();
@@ -713,9 +761,14 @@
       // modal is dismissed. Retry only at the older edge, under the same
       // visual cover used for a normal switch, with a way back to this card.
       const recentlyTried = s.retryEdge === s.current && performance.now() < s.retryEdgeAfter;
-      const unlock = !target && older && (!liveChat || !s.loadedBehindViewer || s.scrollPinned) &&
+      const unlock = !target && older && !s.hasSwitched && (!liveChat || !s.loadedBehindViewer || s.scrollPinned) &&
         (!liveChat || usable(s,s.current)) && !recentlyTried;
-      if (!target && !unlock) return;
+      if (!target && !unlock) {
+        if (older) reportProblem(s,adjacent(s,direction) ? "Preview unavailable" : "No more items loaded");
+        return;
+      }
+      const outgoing = mainMedia(s.panel);
+      if (outgoing?.matches("video")) playback = {time:outgoing.currentTime,paused:outgoing.paused};
       reveal = await holdView(s);
       if (!valid(s)) return closeSession(s);
       // Instagram can recycle the row while Chrome takes the snapshot.
@@ -729,7 +782,7 @@
       maskChat(s,null);
       s.status.textContent = "";
       if (s.panel && !await dismiss(s)) {
-        await restoreViewer(s);
+        await restoreViewer(s,playback);
         return reportProblem(s, "Could not return to the chat");
       }
       s.panel = null;
@@ -746,19 +799,23 @@
           s.retryEdge = s.current;
           s.retryEdgeAfter = performance.now()+8000;
         }
-      } else if (!usable(s,target)) target = await seek(s,direction);
+      } else {
+        if (older) await prepareOlder(s,target);
+        if (!usable(s,target)) target = await seek(s,direction);
+      }
       if (!valid(s)) return closeSession(s);
       if (target) target = await verifyNeighbour(s,direction);
       if (target && await openItem(s,target)) {
+        s.hasSwitched = true;
         changed = true;
         s.cover.hidden = true;
       } else {
-        await restoreViewer(s);
+        await restoreViewer(s,playback);
         if ((s.cancelled || (unlock && !target)) && s.panel) s.cover.hidden = true;
         else reportProblem(s, target ? "Could not open this item" : "No more items loaded");
       }
     } catch {
-      if (!s.cover.hidden) await restoreViewer(s).catch(()=>{});
+      if (!s.cover.hidden) await restoreViewer(s,playback).catch(()=>{});
       reportProblem(s, "Could not switch items");
     } finally {
       try {

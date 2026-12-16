@@ -4,6 +4,7 @@ const {chromium}=require("playwright");
 const {PNG}=require("pngjs");
 const assert=require("node:assert/strict");
 const path=require("node:path");
+const clip=require("node:fs").readFileSync(path.join(__dirname,"clip.webm"));
 const ext=path.resolve("extension");
 (async()=>{
   const c=await chromium.launchPersistentContext("",{
@@ -16,7 +17,15 @@ const ext=path.resolve("extension");
     page.setDefaultTimeout(8500);
     await c.route("**/*",route=>{
       const url=new URL(route.request().url());
-      if(url.pathname.endsWith(".webm"))return route.fulfill({contentType:"video/webm",path:path.join(__dirname,"clip.webm")});
+      if(url.pathname.endsWith(".webm")){
+        // Chrome needs byte range support for seeking, even with a local clip.
+        const range=/^bytes=(\d+)-(\d*)/.exec(route.request().headers().range || "");
+        const start=range?Number(range[1]):0;
+        const end=Math.min(clip.length-1,range?.[2]?Number(range[2]):clip.length-1);
+        const headers={"accept-ranges":"bytes"};
+        if(range)headers["content-range"]="bytes "+start+"-"+end+"/"+clip.length;
+        return route.fulfill({status:range?206:200,contentType:"video/webm",headers,body:clip.subarray(start,end+1)});
+      }
       if(!url.pathname.startsWith("/direct/"))return route.fulfill({contentType:"text/html",body:"Preview"});
       return route.fulfill({contentType:"text/html",body:`<!doctype html>
       <style>
@@ -97,11 +106,20 @@ const ext=path.resolve("extension");
     await page.mouse.wheel(0,200);
     await page.waitForFunction(()=>document.querySelector("#comments").scrollTop>0);
     await page.mouse.move(260,200);
+    const position=()=>page.locator("video").evaluate(v=>({paused:v.paused,time:v.currentTime,duration:v.duration,end:v.seekable.length?v.seekable.end(0):null}));
     for(let n=1;n<=11;n++){
+      if(n===6) {
+        await page.locator("video").evaluate(v=>{v.pause();v.currentTime=v.duration/2;});
+        await page.waitForFunction(()=>!document.querySelector("video").seeking);
+        console.log("before",await position());
+        assert(await page.locator("video").evaluate(v=>v.paused && Math.abs(v.currentTime-v.duration/2)<.1));
+      }
       await page.mouse.wheel(0,-120);
       if(n===6){
         await page.waitForSelector(host+"[aria-busy]");
         await ready(5);
+        console.log("after",await position());
+        assert(await page.locator("video").evaluate(v=>v.paused && Math.abs(v.currentTime-v.duration/2)<.1));
         await page.mouse.wheel(0,-120);
       }
       if(n===3)for(let k=0;k<4;k++)await page.mouse.wheel(0,-80);

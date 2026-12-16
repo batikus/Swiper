@@ -90,11 +90,13 @@ const ext=path.resolve("extension");
       if (mode==="paused") {
         // Reverse both before and after the cover takes over. A real user
         // must be able to leave a slow search without dismissing the post.
-        await page.goto("https://www.instagram.com/direct/t/paused/");
-        await page.getByText("Reel 2",{exact:true}).click();
-        await ready(2);
-        await page.mouse.move(260,200);
         for(const covered of [false,true]) {
+          // Start each cancellation with an empty buffer. Returning to 2
+          // after the reversal now prepares the next batch during the switch.
+          await page.goto("https://www.instagram.com/direct/t/paused/");
+          await page.getByText("Reel 2",{exact:true}).click();
+          await ready(2);
+          await page.mouse.move(260,200);
           await page.mouse.wheel(0,-120);
           await page.waitForSelector("[data-swiper][data-searching]");
           if(covered) await page.waitForFunction(()=>!document.querySelector("[role=dialog]") &&
@@ -104,6 +106,9 @@ const ext=path.resolve("extension");
           assert.equal(await page.locator('[aria-label="Loading"]').count(),0);
           await page.mouse.wheel(0,-120);
           await ready(2);
+          await page.waitForFunction(()=>total>3);
+          await page.mouse.wheel(0,-120);
+          await ready(3);
         }
         console.log("Reverse during search OK");
       }
