@@ -22,21 +22,36 @@
 
   function scopeFor(node) {
     const main = node.closest('main,[role="main"]') || document.body;
-    let group, candidate;
+    let group, candidate, best = -1;
     for (let p = node.parentElement; p; p = p.parentElement) {
       if (p.matches(region)) group = p;
-      if (p.clientHeight > 120 && /auto|scroll|hidden/.test(getComputedStyle(p).overflowY)) {
-        if (p.scrollHeight > p.clientHeight + 2 && !p.matches(messageRow)) {
-          // A nested list may contain only one batch of messages. Its
-          // scrollable parent also contains the batches prepended later.
-          const scope = { list:p, scroll:p };
-          if (p.querySelectorAll(messageRow).length > 1 || p.matches(region)) return scope;
-          if (!candidate || candidate.scroll.scrollHeight <= candidate.scroll.clientHeight) candidate = scope;
-        } else if (p.matches(region) && !candidate) candidate = { list:p, scroll:p };
+      if (p.clientHeight > 120 && !p.matches(messageRow)) {
+        const overflow = getComputedStyle(p).overflowY;
+        const scrollable = /auto|scroll/.test(overflow);
+        const range = p.scrollHeight - p.clientHeight;
+        // A clipped preview or batch can have its own scrollHeight, but
+        // only the surrounding conversation requests more messages.
+        if (scrollable || (overflow === "hidden" && (range > 2 || p.matches(region)))) {
+          const many = p.matches(region) || p.querySelectorAll(messageRow).length > 1;
+          const score = (scrollable ? 8 : 0) + (range > 2 ? 4 : 0) + (many ? 2 : 0);
+          if (score > best) {
+            candidate = { list:p, scroll:p };
+            best = score;
+          }
+        }
       }
       if (p === main) break;
     }
     return candidate || { list: group || main, scroll: document.scrollingElement };
+  }
+
+  const avatar = /profile picture|foto (?:del|di) profilo|immagine del profilo|avatar/i;
+  const photo = /photo|foto|immagine|collage|carosello|carousel|album/i;
+  function thumbnail(action) {
+    if (action.matches("img,video")) return action;
+    return [...action.querySelectorAll("img,video")].find(el =>
+      !avatar.test(el.alt || el.getAttribute("aria-label") || "") &&
+      (!el.width || el.width >= 60) && (!el.height || el.height >= 60));
   }
 
   function identify(element, list) {
@@ -47,36 +62,38 @@
     const action = link || element.closest(button) || element;
     if (!list.contains(action) || action === list || action.matches('[aria-disabled="true"],[disabled]')) return;
     const box = element.getBoundingClientRect();
-    const label = [element.alt, link?.querySelector("img")?.alt,
-      element.getAttribute("aria-label"), action.getAttribute("aria-label")].join(" ");
-    if (/profile picture|foto (?:del|di) profilo|avatar|sticker|adesivo|emoji|view once|una sola volta|riproduci di nuovo|replay photo|disappearing/i.test(label)) return;
+    const thumb = element.matches("img,video") ? element : thumbnail(action);
+    const label = [thumb?.alt, element.getAttribute("aria-label"), action.getAttribute("aria-label")].join(" ");
+    if (avatar.test(label) || /sticker|adesivo|emoji|view once|una sola volta|riproduci di nuovo|replay photo|disappearing/i.test(label)) return;
     if (!link && (Math.min(box.width,box.height) < 60 || Math.max(box.width,box.height) < 92)) return;
     const row = element.closest(messageRow);
     // Shared posts often expose only a large author/caption button. Never
     // treat the small message actions or a voice note as a media card.
-    const card = row && action === element && action.matches('button,[role="button"]') &&
-      box.width >= 120 && box.height >= 100 && row.querySelector('a[href]') &&
-      !row.querySelector('audio,[role="slider"]') && !action.closest('[aria-label="Message actions" i]') &&
-      !/reazion|reaction|rispondi|reply|opzioni|options|invia|send|inoltra|forward|elimina|delete/i.test(label);
-    if (!link && !card && !element.matches("video,img") && !/reel|photo|foto|immagine|video|collage/i.test(label) &&
+    if (!link && (action.closest('[aria-label="Message actions" i]') ||
+        /reazion|reaction|\b(rispondi|reply|opzioni|options|invia|send|inoltra|forward|elimina|delete)\b/i.test(action.getAttribute("aria-label") || ""))) return;
+    const post = /\bpost\b|carosello|carousel|album/i.test(label);
+    const card = action === element && action.matches(button) &&
+      box.width >= 120 && box.height >= 100 && (post || row?.querySelector('a[href]')) &&
+      !row?.querySelector('audio,[role="slider"]');
+    if (!link && !card && !element.matches("video,img") && !photo.test(label) && !/reel|video/i.test(label) &&
         !(action.matches(button) && element.style.backgroundImage)) return;
     if (action.matches('button[type="submit"],[aria-pressed]') || action.closest("form")) return;
     const id = row?.dataset.messageId || row?.dataset.itemId || "";
-    const thumb = card && element.querySelector("img,video");
     const src = element.currentSrc || element.src || element.poster || thumb?.currentSrc || thumb?.src;
+    const background = element.style.backgroundImage || (card && action.querySelector('[style*="background-image"]')?.style.backgroundImage);
     const key = (link && code(link.pathname)) || id || (src && new URL(src, location.href).pathname) ||
-      element.style.backgroundImage || (card && (element.textContent.trim() || label.trim()));
+      background || (card && (element.textContent.trim() || label.trim()));
     const video = element.matches("video") || action.querySelector("video") ||
       /reel|video/i.test(label) || /\/reels?\//.test(link?.pathname || "");
     // Unknown shared posts may be Reels. Explicit photos never consume the
     // requested video budget, but keep their position in the conversation.
-    const isVideo = !!video || (!!(link || card) && !/photo|foto|immagine|collage/i.test(label));
+    const isVideo = !!video || (!!(link || card) && !photo.test(label) && !post);
     return { element, action, key: key && id + "|" + key, top:box.top, left:box.left, isVideo };
   }
 
   function collect(list) {
     const seen = new Map();
-    for (const el of list.querySelectorAll('img,video,a[href*="/reel/"],a[href*="/reels/"],a[href*="/p/"],[role="button"],button,[role="img"],div[style*="background-image"]')) {
+    for (const el of list.querySelectorAll('img,video,a[href*="/reel/"],a[href*="/reels/"],a[href*="/p/"],[role="link"],[role="button"],button,[role="img"],[style*="background-image"]')) {
       const item = identify(el, list);
       if (!item || seen.has(item.action)) continue;
       seen.set(item.action, item);
@@ -144,6 +161,7 @@
   // URLs, since people sometimes share the same Reel more than once.
   function merge(s, batch, direction) {
     const known = s.items;
+    const active = new Map(batch.map(item => [item.action,item.key]));
     const used = new Set();
     const matches = batch.map(item => {
       const old = known.find(k => !used.has(k) && k.action === item.action && k.key === item.key);
@@ -152,13 +170,19 @@
     });
     batch.forEach((v,i) => {
       if (matches[i] || !v.key) return;
-      const old = known.find(k => !used.has(k) && k.key === v.key && !k.action.isConnected);
+      // Virtualized rows often keep the same connected button and replace
+      // only its href, image or message ID. The old card is then offscreen.
+      const old = known.find(k => !used.has(k) && k.key === v.key && active.get(k.action) !== k.key);
       if (old) { matches[i] = old; used.add(old); }
     });
     batch.forEach((v,i) => { if (matches[i]) Object.assign(matches[i], v); });
     const first = matches.findIndex(Boolean);
     const last = matches.findLastIndex(Boolean);
     if (first < 0) {
+      // The pending page can arrive after a swipe reversed the scroll.
+      // At a known boundary the other side already has cached neighbours.
+      if (s.range?.first === known[0] && s.range?.last !== known.at(-1)) direction = -1;
+      else if (s.range?.last === known.at(-1) && s.range?.first !== known[0]) direction = 1;
       if (direction < 0) known.unshift(...batch);
       if (direction > 0) known.push(...batch);
     } else {
@@ -173,6 +197,7 @@
         if (right===left+1) known.splice(right,0,...batch.slice(start,i));
       }
     }
+    return batch.map((item,i) => matches[i] || item);
   }
 
   function reconnect(s) {
@@ -202,12 +227,12 @@
   // Ask the browser to warm only resources already linked by the conversation.
   // Never open a hidden viewer or play a message to discover its media URL.
   function warm(s, item) {
-    if (s.assets.has(item)) return;
+    if (s.assets.has(item) || !usable(s,item)) return;
     const video = item.element.matches("video") ? item.element : item.action.querySelector("video");
-    const image = item.element.matches("img") ? item.element : item.action.querySelector("img");
+    const image = thumbnail(item.action);
     const link = item.action.closest("a[href]");
     const url = video?.currentSrc || video?.src || video?.querySelector("source[src]")?.src;
-    const poster = video?.poster || image?.currentSrc || image?.src;
+    const poster = video?.poster || (image?.matches("img") && (image.currentSrc || image.src));
     if (!url && !poster && !link) return;
     let preview, request;
     if (poster) {
@@ -249,7 +274,7 @@
     return older.length >= s.goal;
   }
 
-  function scheduleFill(s) {
+  function scheduleFill(s, idle = 180) {
     clearTimeout(s.fillTimer);
     const token = ++s.generation;
     s.fillTimer = setTimeout(async () => {
@@ -257,8 +282,7 @@
       const running = () => valid(s) && !s.busy && token === s.generation &&
         visible(s.panel) && s.list.isConnected && visible(s.scroll) && performance.now() < until;
       if (!running()) return;
-      const anchor = s.current.element;
-      const top = anchor.getBoundingClientRect().top;
+      const top = usable(s,s.current) ? s.current.element.getBoundingClientRect().top : null;
       try {
         if (fillReady(s) || performance.now() < s.retryAfter) return;
         await scanHistory(s,-1,running,true);
@@ -270,20 +294,19 @@
         // A foreground swipe always rechecks the live conversation.
         s.retryAfter = performance.now()+3000;
       } finally {
-        if (running() && usable(s,s.current)) {
+        if (running() && top !== null && usable(s,s.current)) {
           const offset = s.current.element.getBoundingClientRect().top - top;
           if (Math.abs(offset)>1) s.scroll.scrollBy({top:offset,behavior:"instant"});
         }
       }
-    },180);
+    },idle);
   }
 
   function refreshHistory(s, direction) {
     const batch = collect(s.list).filter(v => !s.panel?.contains(v.element));
-    merge(s,batch,direction);
-    const mounted = new Set(batch.map(v=>v.action));
-    const first = s.items.findIndex(item=>mounted.has(item.action));
-    const last = s.items.findLastIndex(item=>mounted.has(item.action));
+    const mounted = new Set(merge(s,batch,direction || s.lastTravel || 0));
+    const first = s.items.findIndex(item=>mounted.has(item));
+    const last = s.items.findLastIndex(item=>mounted.has(item));
     if (first >= 0) s.range = {first:s.items[first],last:s.items[last]};
   }
 
@@ -315,7 +338,7 @@
   // concurrently. A virtualized target may be newer than the mounted rows
   // even when the requested direction is "previous".
   async function scanHistory(s, direction, running, filling) {
-    let moved = 0, retries = 0;
+    let moved = 0, retries = 0, reversals = 0;
     while (running()) {
       if (!reconnect(s)) break;
       refreshHistory(s,moved);
@@ -329,12 +352,21 @@
       }
       const scroller = s.scroll;
       if (!travel) break;
+      if (moved && moved !== travel && ++reversals > 2) break;
+      if (!moved && s.lastTravel === -travel && s.movedAt) {
+        // Let the last background request settle before reversing it.
+        const remaining = 240 - (performance.now() - s.movedAt);
+        if (remaining > 0) { await delay(Math.ceil(remaining)); continue; }
+      }
       if (travel > 0 && !moved && !target && atLatest(scroller)) break;
       const top = scroller.scrollTop, height = scroller.scrollHeight;
       const edge = travel < 0 ? s.list.firstElementChild : s.list.lastElementChild;
+      const frontier = travel < 0 ? s.range?.first : s.range?.last;
+      const mounted = usable(s,frontier);
       const delta = Math.max(160, Math.floor(scroller.clientHeight * .85));
       scroller.scrollBy({top:travel * delta, behavior:"instant"});
-      moved = travel;
+      s.lastTravel = moved = travel;
+      s.movedAt = performance.now();
       if (Math.abs(scroller.scrollTop - top) > 1) {
         retries = 0;
         await delay(110);
@@ -350,7 +382,8 @@
         if (!running()) return;
         // A virtual list may already have replaced this page while we
         // waited. Scan it before another scroll can skip the new rows.
-        if ((edge && !edge.isConnected) || scroller.scrollHeight !== height) continue;
+        if ((edge && !edge.isConnected) || scroller.scrollHeight !== height ||
+            (mounted && !usable(s,frontier))) continue;
         scroller.scrollBy({top:-nudge,behavior:"instant"});
         scroller.dispatchEvent(new Event("scroll"));
       }
@@ -359,7 +392,8 @@
         if (!running() || !scroller.isConnected || scroller.scrollHeight !== height ||
             Math.abs(scroller.scrollTop-top)>2 || (edge && !edge.isConnected)) return true;
         refreshHistory(s,travel);
-        return s.items.length !== prior || (!filling && usable(s,adjacent(s,direction)));
+        return s.items.length !== prior || (mounted && !usable(s,frontier)) ||
+          (!filling && usable(s,adjacent(s,direction)));
       };
       const wait = travel > 0 ? 520 : retries ? 3200 : 2100;
       let progress = await waitFor(s,changed,wait);
@@ -397,13 +431,8 @@
 
   async function openItem(s, item) {
     if (!valid(s) || thread() !== s.thread || !usable(s,item)) return;
-    const box = item.element.getBoundingClientRect();
-    const bounds = s.scroll.getBoundingClientRect();
-    if (box.top < Math.max(0,bounds.top) || box.bottom > Math.min(innerHeight,bounds.bottom)) {
-      item.element.scrollIntoView({block:"nearest",behavior:"instant"});
-      await delay(60);
-    }
-    if (!valid(s) || thread() !== s.thread || !usable(s,item)) return;
+    // Click the verified card in the same task. Scrolling it to the edge
+    // can recycle the entire batch before Instagram handles the click.
     s.historyIndex = navigation.currentEntry?.index;
     s.url = location.href;
     // Allow Instagram's in-page handler, never follow an unhandled link to
@@ -554,13 +583,14 @@
     try {
       document.documentElement.append(s.loader);
       s.loader.showPopover();
+      if (s.list.isConnected && visible(s.scroll)) refreshHistory(s,0);
       let target = adjacent(s,direction);
       if (s.panel && s.list.isConnected && visible(s.scroll)) {
         if (!usable(s,target)) target = await seek(s,direction);
         if (s.cancelled || !valid(s) || !visible(s.panel)) return;
         // Instagram sometimes suspends pagination while a modal is open.
         // Retry older history with the chat unlocked behind the transition.
-          if (!target && (direction > 0 || !usable(s,s.current))) return;
+        if (!target && (direction > 0 || !usable(s,s.current))) return;
       } else if (s.panel && !target && direction > 0) {
         return;
       }
@@ -592,7 +622,10 @@
         s.loader.remove();
         s.host.removeAttribute("aria-busy");
         s.busy = false;
-        if (valid(s) && !s.cancelled) scheduleFill(s);
+        if (valid(s) && !s.cancelled) {
+          fillReady(s);
+          scheduleFill(s,500);
+        }
       }
     }
   }
