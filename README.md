@@ -1,4 +1,4 @@
-# Swiper 1.3.2 for Chrome
+# Swiper 1.3.3 for Chrome
 
 Swiper lets you switch between full-screen videos in open tabs and browse photos and Reels in order in an Instagram conversation.
 
@@ -41,7 +41,7 @@ When you close the viewer with **X** or **Esc**, Swiper tries to center the last
 3. Swiper scrolls the conversation in the background to prepare up to **20 older Reels**, then looks for another 10 after every 10 you reach. Photos keep their place. If only previews are available, Swiper prepares images and post links. When the video itself is available, Swiper asks Chrome to preload it. The amount downloaded depends on Instagram and Chrome.
 4. Swiper covers the chat with a dark background while the viewer is open. A loading ring appears between the arrows during a switch. Press **Esc** to cancel a search or reverse direction with the wheel or arrow keys to go back.
 5. Swiper watches for changes even when Instagram replaces previews without changing the chat height. Before opening the last known preview, it may wait up to 3.2 seconds for the next page. If loading stalls, it briefly scrolls down and back up. It rechecks message order before switching.
-6. Swiper requests more messages as it switches to the last preview. When you see **Scroll up again to search the chat**, press **↑** or scroll up again. Swiper can retry behind the transition for up to three seconds. If it finds nothing, it tries to restore the Reel and playback position, then waits eight seconds before repeating the same recovery. New previews remain accessible during the wait.
+6. If Direct pauses loading while you watch a Reel, Swiper retries once within the same upward swipe. The search behind the transition lasts up to three seconds. If it finds nothing, Swiper tries to restore playback and waits eight seconds before repeating the same recovery. You can open a newly available preview immediately.
 
 Swiper keeps the previous frame visible while the next player loads. Newer Reels slide up and older ones slide down over 280 ms. Controls and comments stay in place. With reduced motion enabled, the switch is immediate. If no video frame appears within about four seconds, Swiper reveals Instagram’s controls so you can start playback. Temporary frames stay in memory only during the switch.
 

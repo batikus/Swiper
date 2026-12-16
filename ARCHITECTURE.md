@@ -1,4 +1,4 @@
-# Swiper 1.3.2 · Architecture and debugging
+# Swiper 1.3.3 · Architecture and debugging
 
 ## Where the code runs
 
@@ -77,13 +77,14 @@ In 1.3.0, the covered chat uses the shared loader. Page arrival can end the wait
 | Event | Behavior |
 |---|---|
 | ↑ with a card available | Verify its identity and switch to the adjacent card |
-| ↑ with no card available | Search with the player active. On failure, save `edge.item = current`, keep the player open, and display a notice |
-| Second ↑ on the same card | Recheck the DOM. If necessary, run a final brief check, then search the covered chat for up to three seconds if the original card can be recovered |
+| ↑ with no card available | Search with the player active and recheck rows at the deadline for late arrivals |
+| Preview still missing and pagination appears paused | Reactivate the chat behind the transition and retry once for up to three seconds within the same gesture |
+| End of a fully mounted list with no pagination signals | Keep the player open |
 | No result in the chat either | Try to reopen the Reel at its previous position. Wait eight seconds before repeating the same unsuccessful recovery. Newly available cards can open immediately |
 | ↓ during an upward search | Cancel the search and reverse direction after cleanup |
 | Esc during a search | Cancel without queuing a movement |
 
-If the session starts at the oldest card, Swiper can try recovery on the first swipe. When it cannot identify the current node, it avoids closing a viewer it might be unable to restore.
+In 1.3.3, automatic recovery considers known but unmounted cards, profile previews, reversed scrolling, activity indicators, and scroll locks. In a virtualized chat, `seek` starts from the current card or its saved distance. It reserves up to 250 ms for nearby rows to reappear before moving again. Recovery requires a user gesture. An unsuccessful attempt never triggers another attempt automatically.
 
 ## Transitions and time limits
 
@@ -95,8 +96,8 @@ The vertical transition lasts 280 ms with 16 ms of overlap. Reduced motion skips
 |---|---|
 | Normal foreground search | Up to 5.5 s |
 | Preparation before opening the last known card | Up to 3.2 s |
-| Brief check when pagination appears suspended | 1.2 s |
-| Check on a second swipe from the same card | 300 ms |
+| Initial check with virtualization or loading signals | 500 ms |
+| Check in a regular list with no recent loading behind the viewer | 1.2 s |
 | Search in the covered chat | Up to 3 s |
 | Shared swipe budget | 8.5 s |
 | Separate recovery window once the player has closed | Up to 2.5 s |
@@ -128,11 +129,11 @@ Open **DevTools → Console**, enable **Verbose**, and filter for `[Swiper:Direc
 | `dismissed`, `verified`, `gap`, `missing` | Returned to chat, verified a neighbor, failed verification, or found no candidate |
 | `handoff-ready`, `handoff-empty` | Preparation before the last card found an older item or finished without one |
 | `found`, `stalled`, `deadline`, `cancelled` | Search outcome. `ms` gives the elapsed time |
-| `edge-miss`, `edge-retry` | First unsuccessful attempt or a retry in the covered chat |
+| `edge-idle`, `edge-retry` | Search ended with the player open or switched to automatic recovery in the covered chat |
 | `cooldown` | Recovery already attempted. `ms` gives the remaining wait |
 | `restore`, `changed`, `unchanged` | Recovery start and gesture outcome. For the last two events, `ms` gives the total elapsed time |
 
-A typical trace shows `swipe → stalled → edge-miss → unchanged`, followed by `swipe → deadline → edge-retry → found → changed`. If `known` grows and `index` changes without a `changed` event, older rows may have been prepended. A `deadline` alone does not establish that the chat history has ended.
+A typical automatic recovery follows `swipe → deadline → edge-retry → dismissed → found → verified → changed`. If `known` grows and `index` changes without a `changed` event, older rows may have been prepended. A `deadline` alone does not establish that the chat history has ended.
 
 ## Video playback across tabs
 

@@ -12,7 +12,7 @@
   const button = 'button,[role="button"],[role="link"],a[href]';
   const messageRow = '[aria-roledescription="message" i],[aria-roledescription="messaggio" i],[data-message-id],[data-item-id]';
   const INITIAL = 20, REFILL = 10;
-  const SEARCH_MS = 5500, EDGE_RETRY_MS = 3000, COOLDOWN_MS = 8000;
+  const SEARCH_MS = 5500, PROBE_MS = 500, EDGE_RETRY_MS = 3000, COOLDOWN_MS = 8000;
   const SWITCH_MS = 8500, RESTORE_MS = 2500;
   const until = (s, ms) => Math.min(performance.now()+ms, s.stepUntil ?? Infinity);
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -482,7 +482,7 @@
     if (first >= 0) s.range = {first:s.items[first],last:s.items[last]};
   }
 
-  async function seek(s, direction, timeout = SEARCH_MS) {
+  async function seek(s, direction, timeout = SEARCH_MS, fromCurrent = false) {
     const scroll = s.scroll;
     const start = scroll.scrollTop;
     const top = usable(s,s.current) ? s.current.element.getBoundingClientRect().top : null;
@@ -493,6 +493,18 @@
       (s.panel ? visible(s.panel) : thread() === s.thread);
     try {
       s.host.setAttribute("data-searching", "");
+      if (fromCurrent && !usable(s,adjacent(s,direction))) {
+        // The prefetcher can be several screens away. Let Direct mount the
+        // local window before moving farther or re-entering the loading zone.
+        if (usable(s,s.current)) exposeNeighbour(s,direction);
+        else scroll.scrollTo({top:bounds(scroll).max-s.returnDistance,behavior:"instant"});
+        await waitFor(s,()=>{
+          if (!running()) return true;
+          if (!reconnect(s)) return false;
+          refreshHistory(s,direction);
+          return usable(s,adjacent(s,direction));
+        },250);
+      }
       const target = await scanHistory(s,direction,running,deadline);
       if (running() && target) {
         trace(s,"found",direction,performance.now()-began);
@@ -644,7 +656,10 @@
       const step = Math.max(1, Math.floor(scroll.clientHeight * .78));
       const here = scroll.scrollTop;
       let position = Math.max(min, Math.min(max,here + travel*step));
-      if (Math.abs(here-edge)<2 && range > 2 && !loading(s.list)) {
+      // Direct keeps a progressbar mounted even between loads. On a covered
+      // retry, cross the real scroll threshold once instead of waiting at it.
+      const retryEdge = !s.panel && mode==="seek" && direction<0 && !moved;
+      if (Math.abs(here-edge)<2 && range > 2 && (retryEdge || !loading(s.list))) {
         // Re-enter the loading zone from outside. Stay clear of the other
         // sentinel in a short two-way virtual list.
         const away = Math.min(scroll.clientHeight*1.25,range > step ? range-24 : range/2);
@@ -966,34 +981,38 @@
       if (liveChat) refreshHistory(s,0);
       let target = adjacent(s,direction);
       const older = direction < 0;
-      const backgroundActive = s.backgroundFrontier === s.items[0] && !s.scrollPinned;
+      const virtual = liveChat && Boolean(s.current.profile || bounds(s.scroll).min<0 ||
+        s.mountedCount < s.items.length);
       const edge = older && s.edge?.item === s.current ? s.edge : null;
       trace(s,"swipe",direction);
       // Re-read mounted rows first: newly arrived content always wins, even
       // during cooldown. Otherwise don't run the same history scan twice.
-      if (edge && performance.now() < edge.retryAt && !target) {
+      if (edge && performance.now() < edge.retryAt && !usable(s,target) && !insideGap(s,target)) {
         trace(s,"cooldown",direction,edge.retryAt-performance.now());
         return reportProblem(s,"No new items. Try again shortly");
       }
       if (liveChat && !usable(s,target) && !insideGap(s,target)) {
-        const probe = older && !target && !backgroundActive;
-        const timeout = edge ? 300 : probe ? 1200 : SEARCH_MS;
+        const probe = older && (virtual || s.scrollPinned || loading(s.list));
+        const timeout = probe ? PROBE_MS :
+          older && !target && s.backgroundFrontier!==s.items[0] ? 1200 : SEARCH_MS;
         target = await seek(s,direction,timeout);
       }
       if (s.cancelled || !valid(s) || !visible(s.panel)) return;
-      // A successful page earlier in the session says nothing about whether
-      // Instagram still paginates behind this particular viewer. A second
-      // explicit swipe at the same boundary permits one covered retry.
-      const initial = !s.hasSwitched && (!liveChat || !backgroundActive || s.scrollPinned);
-      const unlock = !target && older && (initial || edge) &&
-        (!edge || performance.now() >= edge.retryAt) && (!liveChat || usable(s,s.current));
+      // A page may commit in the same frame as the probe deadline. Do not
+      // lose an already known, temporarily unmounted neighbour on timeout.
+      if (older && !target && reconnect(s)) {
+        refreshHistory(s,0);
+        const next=adjacent(s,direction);
+        if (usable(s,next) || insideGap(s,next)) target=next;
+      }
+      const needsChat = !liveChat || virtual || s.scrollPinned || loading(s.list) ||
+        adjacent(s,direction) || !s.hasSwitched;
+      // A single gesture owns both attempts. Leave the live player alone
+      // at a plain, fully mounted end with no sign of missing rows.
+      const unlock = older && !target && needsChat &&
+        (!liveChat || usable(s,s.current) || (virtual && Number.isFinite(s.returnDistance)));
       if (!target && !unlock) {
-        if (older) {
-          s.edge = edge || {item:s.current,retryAt:0};
-          trace(s,"edge-miss",direction);
-          reportProblem(s,liveChat && !usable(s,s.current) ?
-            "Current preview unavailable" : "Scroll up again to search the chat");
-        }
+        if (older) trace(s,"edge-idle",direction);
         return;
       }
       if (unlock) trace(s,"edge-retry",direction);
@@ -1023,7 +1042,7 @@
         // thread. It may now be a different ancestor of the same card.
         refreshHistory(s,0);
         if (usable(s,s.current)) Object.assign(s,scopeFor(s.current.element));
-        target = await seek(s,direction,EDGE_RETRY_MS);
+        target = await seek(s,direction,EDGE_RETRY_MS,virtual);
         if (target) {
           s.scrollPinned = false;
           s.retryAfter = 0;

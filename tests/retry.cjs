@@ -21,7 +21,7 @@ const ext=path.resolve("extension");
       return route.fulfill({contentType:"text/html",body:`<!doctype html>
       <style>
         main{height:400px;overflow:auto;overflow-anchor:none}
-        a{display:block;width:200px;height:180px}
+        main>a,main>[role=button]{display:block;width:200px;height:180px}
         [role=dialog]{position:fixed;inset:30px 100px;background:#222}
         video{width:350px;height:420px}
       </style>
@@ -38,9 +38,16 @@ const ext=path.resolve("extension");
           const height=chat.scrollHeight;
           while(total<limit){
             const n=total++;
-            const a=document.createElement("a");
-            a.href="/reel/private_key_"+n+"/";
-            a.textContent="Sensitive_message_"+n;
+            const clip=mode==="clips";
+            const a=document.createElement(clip?"div":"a");
+            if(clip){
+              a.setAttribute("role","button");
+              a.setAttribute("aria-roledescription","message");
+              a.innerHTML='<a href="/profile_'+n+'/">author_'+n+'</a><span role="img" aria-label="Clip">Clip</span>';
+            }else{
+              a.href="/reel/private_key_"+n+"/";
+              a.textContent="Sensitive_message_"+n;
+            }
             a.onclick=e=>{
               e.preventDefault();
               clearTimeout(pending);pending=null;
@@ -66,7 +73,7 @@ const ext=path.resolve("extension");
           const edge=mode==="reverse"?chat.clientHeight-chat.scrollHeight:0;
           if(!opened.length || chat.scrollTop>edge+1 || pending)return;
           if(total===3){add(4);return;}
-          if(mode==="private_thread" && (opened.at(-1)!==total-1 || total>=8))return;
+          if((mode==="private_thread" || mode==="clips") && (opened.at(-1)!==total-1 || total>=8))return;
           if(document.querySelector("[role=dialog]") || total>=12)return;
           requests++;
           if(mode==="skeleton") {
@@ -109,35 +116,52 @@ const ext=path.resolve("extension");
       assert.equal(await page.evaluate(()=>requests),2,mode+" page request count");
       console.log(mode,"4 → 5 and 8 → 9 in one swipe OK");
     }
+    // No indicator and no post permalink, only a share with a profile link.
+    // The fourth player must open first before Direct accepts another page.
+    await page.goto("https://www.instagram.com/direct/t/clips/");
+    await page.locator('[role="button"]').last().click();
+    await check(0);
+    for(let n=1;n<=5;n++){
+      await page.keyboard.press("ArrowUp");
+      await page.waitForSelector('[role=dialog][data-n="'+n+'"]');
+      await check(n);
+    }
+    assert.deepEqual(await page.evaluate(()=>opened),[0,1,2,3,4,5]);
+    assert.equal(await page.evaluate(()=>requests),1);
+    assert.equal(trace.filter(line=>line.includes("edge-retry")).length,1);
+    console.log("Clip without progressbar recovered in one key press OK");
+    trace.length=0;
     await page.goto("https://www.instagram.com/direct/t/private_thread/");
     await page.getByText("Sensitive_message_0",{exact:true}).click();
     await page.waitForFunction(()=>total===4);
     await page.mouse.move(260,200);
     for(let n=1;n<=7;n++){
-      if(n===4 || n===6){
-        const player=await page.locator("video").elementHandle();
-        await swipe();
-        await check(n-1);
-        assert(await player.evaluate(v=>v.isConnected && !v.paused));
-        if(n===4)await page.evaluate(()=>{
-          const loader=document.createElement("span");
-          loader.setAttribute("role","progressbar");
-          loader.textContent="…";
-          chat.append(loader);
-        });
-      }
+      if(n===4)await page.evaluate(()=>{
+        // A permanent progressbar also appears in Direct when no request
+        // is pending. The next page only loads with the dialog closed.
+        const loader=document.createElement("span");
+        loader.setAttribute("role","progressbar");
+        loader.textContent="…";
+        chat.append(loader);
+      });
       await swipe();
       await check(n);
     }
     assert.deepEqual(await page.evaluate(()=>opened),[0,1,2,3,4,5,6,7]);
-    console.log("Retry after 4 and 6 OK");
+    assert.equal(trace.filter(line=>line.includes("edge-retry")).length,2);
+    console.log("Automatic retry after 4 and 6 in one swipe OK");
     // At a real end even a permanent progressbar must not keep busy set.
     await swipe();await check(7);
+    const restored=await page.locator("video").elementHandle();
     await swipe();await check(7);
-    const before=await page.evaluate(()=>opened.length);
     await swipe();await check(7);
-    assert.equal(await page.evaluate(()=>opened.length),before);
-    assert(trace.some(line=>line.includes("edge-retry")));
+    assert(await restored.evaluate(v=>v.isConnected && !v.paused));
+    assert.equal(trace.filter(line=>line.includes("edge-retry")).length,3);
+    assert.equal(trace.filter(line=>line.includes("cooldown")).length,2);
+    // A late response must bypass cooldown and open the adjacent card.
+    await page.evaluate(()=>add(10));
+    await swipe();await check(8);
+    assert.equal(trace.filter(line=>line.includes("edge-retry")).length,3);
     assert(!trace.some(line=>/private_|Sensitive_|instagram\.com/.test(line)));
     assert.deepEqual(errors,[]);
     console.log("Bounded end, cooldown and anonymous diagnostics OK");
